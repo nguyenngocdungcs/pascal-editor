@@ -1,0 +1,40 @@
+export const GRID_STEP_M = 0.05
+export const LOT_MIN_M = 2.0
+export const LOT_MAX_M = 200.0
+export const DEFAULT_FLOOR_0_HEIGHT_M = 3.6
+export const DEFAULT_EXTERIOR_WALL_THICKNESS_M = 0.2
+export const LOT_SOUTH_FRONT_EDGE = 2
+export const LOT_NORTH_ROTATION = 0
+
+/**
+ * Round a length in meters to the nearest 0.05 m multiple,
+ * avoiding floating-point noise (e.g. 5.050000000000001 -> 5.05).
+ */
+export function roundToGrid(value: number): number {
+  const rounded = Math.round(value / GRID_STEP_M) * GRID_STEP_M
+  return Number(rounded.toFixed(2))
+}
+
+/**
+ * Format a numeric dimension/area for concise English tool output.
+ * Always shows at least 1 decimal place (5.0, 20.0, 3.6), or 2 when needed (5.05).
+ */
+export function formatNumber(value: number): string {
+  const fixed2 = value.toFixed(2)
+  return fixed2.endsWith('0') ? value.toFixed(1) : fixed2
+}
+
+/**
+ * Validate raw lot dimensions before rounding.
+ */
+export function isValidLotDimension(value: number): boolean {
+  return (
+    typeof value === 'number' && Number.isFinite(value) && value >= LOT_MIN_M && value <= LOT_MAX_M
+  )
+}
+
+export function formatWarningsLine(warningCount: number): string {
+  if (warningCount === 0) return '0 new warnings.'
+  if (warningCount === 1) return '1 new warning. Call check_design to read it.'
+  return `${warningCount} new warnings. Call check_design to read them.`
+}

@@ -4,6 +4,7 @@
   "scripts": {
     "build": "turbo run build",
     "dev": "dotenv -e ./.env -e ./.env.defaults -- turbo run dev --env-mode=loose",
+    "dev:editor": "dotenv -e ./.env -e ./.env.defaults -- turbo run dev --filter=editor --filter=@ai-architect/mcp --env-mode=loose",
     "lint": "biome lint",
     "lints": "bun run lint",
     "lint:fix": "biome lint --write",

@@ -117,6 +117,27 @@
         "typescript": "7.0.2",
       },
     },
+    "packages/ai-architect-mcp": {
+      "name": "@ai-architect/mcp",
+      "version": "0.1.0",
+      "bin": {
+        "ai-architect-mcp": "src/bin/ai-architect-mcp.ts",
+      },
+      "dependencies": {
+        "@modelcontextprotocol/node": "^2.1.2",
+        "@modelcontextprotocol/server": "^2.4.0",
+        "@pascal-app/core": "workspace:*",
+        "@pascal-app/mcp": "workspace:*",
+        "zod": ">=4.6.7 <4.7",
+      },
+      "devDependencies": {
+        "@modelcontextprotocol/client": "^2.4.0",
+        "@pascal/typescript-config": "*",
+        "@types/bun": "^1.4.5",
+        "@types/node": "^26.6.6",
+        "typescript": "npm:@typescript/typescript6@6.0.2",
+      },
+    },
     "packages/cli": {
       "name": "@pascal-app/cli",
       "version": "1.1.6",
@@ -422,6 +443,8 @@
     "three": "0.187.0",
   },
   "packages": {
+    "@ai-architect/mcp": ["@ai-architect/mcp@workspace:packages/ai-architect-mcp"],
+
     "@ai-sdk/anthropic": ["@ai-sdk/anthropic@4.0.107", "", { "dependencies": { "@ai-sdk/provider": "4.0.39", "@ai-sdk/provider-utils": "5.0.83" }, "peerDependencies": { "zod": "^3.25.76 || ^4.1.8" } }, "sha512-7morlNCmT6Qt3Af/QgxAGaeAUXu+W3LvGIvtxL+P8jRs+5Sq7kfH9A8M8FCB9wibzuhDqtLdy6I8tb9qJqGOug=="],
 
     "@ai-sdk/gateway": ["@ai-sdk/gateway@4.0.152", "", { "dependencies": { "@ai-sdk/provider": "4.0.39", "@ai-sdk/provider-utils": "5.0.83", "@vercel/oidc": "3.2.0" }, "peerDependencies": { "zod": "^3.25.76 || ^4.1.8" } }, "sha512-8LYMe0uMPbT3XW/Urhca52TSgHXAlQok74EUkWL3qXWJI7naTxJGSF6B7hvIHur+V6ttSyLLZN0rJk+Qu9psqA=="],

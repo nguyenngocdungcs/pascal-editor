@@ -1,0 +1,9 @@
+{
+  "extends": "@pascal/typescript-config/base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": ["node", "bun"]
+  },
+  "include": ["src"],
+  "exclude": ["node_modules", "dist"]
+}
