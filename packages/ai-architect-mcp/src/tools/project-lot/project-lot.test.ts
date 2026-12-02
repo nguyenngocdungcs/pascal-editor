@@ -588,7 +588,9 @@ describe('Project & Lot MCP tools', () => {
       try {
         const listed = await client.listTools()
         const names = listed.tools.map((t) => t.name).sort()
-        expect(names).toEqual(['create_project', 'list_projects', 'open_project', 'set_lot'])
+        expect(names).toEqual(
+          expect.arrayContaining(['create_project', 'list_projects', 'open_project', 'set_lot']),
+        )
 
         const created = await client.callTool({
           name: 'create_project',

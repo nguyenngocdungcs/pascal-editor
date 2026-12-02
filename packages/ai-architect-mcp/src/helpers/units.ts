@@ -1,7 +1,11 @@
 export const GRID_STEP_M = 0.05
 export const LOT_MIN_M = 2.0
 export const LOT_MAX_M = 200.0
+export const FLOOR_MIN_HEIGHT_M = 2.0
+export const FLOOR_MAX_HEIGHT_M = 8.0
 export const DEFAULT_FLOOR_0_HEIGHT_M = 3.6
+export const DEFAULT_UPPER_FLOOR_HEIGHT_M = 3.3
+export const DEFAULT_ROOF_FLOOR_HEIGHT_M = 2.8
 export const DEFAULT_EXTERIOR_WALL_THICKNESS_M = 0.2
 export const LOT_SOUTH_FRONT_EDGE = 2
 export const LOT_NORTH_ROTATION = 0
@@ -30,6 +34,18 @@ export function formatNumber(value: number): string {
 export function isValidLotDimension(value: number): boolean {
   return (
     typeof value === 'number' && Number.isFinite(value) && value >= LOT_MIN_M && value <= LOT_MAX_M
+  )
+}
+
+/**
+ * Validate raw floor height before rounding.
+ */
+export function isValidFloorHeight(value: number): boolean {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= FLOOR_MIN_HEIGHT_M &&
+    value <= FLOOR_MAX_HEIGHT_M
   )
 }
 
