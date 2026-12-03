@@ -1,0 +1,450 @@
+// Import shims first so @pascal-app/core sees requestAnimationFrame.
+import '../../shims'
+
+import { beforeEach, describe, expect, it } from 'bun:test'
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client'
+import { type LevelNode, WallNode, type ZoneNode } from '@pascal-app/core/schema'
+import { createSceneOperations, SceneBridge, type SceneOperations } from '@pascal-app/mcp'
+import type {
+  ProjectCreateOptions,
+  ProjectStatus,
+  SceneDeleteResult,
+  SceneListOptions,
+  SceneMeta,
+  SceneSaveOptions,
+  SceneStore,
+  SceneWithGraph,
+} from '@pascal-app/mcp/storage'
+import type { ToolErrorPayload, ToolResult } from '../../helpers/errors'
+import { createIsolatedSceneRuntime } from '../../helpers/scene'
+import { createAiArchitectMcpServer } from '../../server'
+import { handleAddFloor } from '../floors'
+import { handleCreateProject } from '../project-lot'
+import { handleCreateRoom } from '../rooms'
+import { handleCheckDesign, handleViewPlan } from './index'
+
+class MockSceneStore implements SceneStore {
+  readonly backend = 'sqlite' as const
+  readonly saveCalls: SceneSaveOptions[] = []
+  private readonly scenes = new Map<string, SceneWithGraph>()
+  private counter = 0
+  private clockTick = 0
+
+  createProject = async (opts: ProjectCreateOptions): Promise<ProjectStatus> => {
+    const id = opts.id ?? `proj_${++this.counter}`
+    const now = this.nextTimestamp()
+    return {
+      id,
+      projectId: id,
+      name: opts.name,
+      editorUrl: `https://example.com/projects/${id}`,
+      url: `https://example.com/projects/${id}`,
+      ownerId: opts.ownerId ?? null,
+      thumbnailUrl: null,
+      publishedVersion: null,
+      latestVersion: null,
+      draftVersion: null,
+      browserVisibleVersion: null,
+      version: 0,
+      isEmpty: true,
+      sizeBytes: 0,
+      nodeCount: 0,
+      graphHash: null,
+      createdAt: now,
+      updatedAt: now,
+    }
+  }
+
+  async save(opts: SceneSaveOptions): Promise<SceneMeta> {
+    this.saveCalls.push(opts)
+    const id = opts.id ?? `proj_${++this.counter}`
+    const existing = this.scenes.get(id)
+    const now = this.nextTimestamp()
+    const serialized = JSON.stringify(opts.graph)
+    const record: SceneWithGraph = {
+      id,
+      name: opts.name,
+      projectId: opts.projectId ?? id,
+      thumbnailUrl: opts.thumbnailUrl ?? null,
+      version: existing ? existing.version + 1 : 1,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      ownerId: opts.ownerId ?? null,
+      sizeBytes: serialized.length,
+      nodeCount: Object.keys(opts.graph.nodes ?? {}).length,
+      editorUrl: `https://example.com/projects/${id}`,
+      url: `https://example.com/projects/${id}`,
+      published: false,
+      isDraft: opts.saveMode === 'draft',
+      saveMode: opts.saveMode ?? 'draft',
+      graphHash: `hash_${id}_${existing ? existing.version + 1 : 1}`,
+      graph: JSON.parse(serialized),
+    }
+    this.scenes.set(id, record)
+    const { graph: _graph, ...meta } = record
+    return meta
+  }
+
+  async load(id: string): Promise<SceneWithGraph | null> {
+    const rec = this.scenes.get(id)
+    return rec ? { ...rec, graph: JSON.parse(JSON.stringify(rec.graph)) } : null
+  }
+
+  async list(opts?: SceneListOptions): Promise<SceneMeta[]> {
+    const items = Array.from(this.scenes.values()).map(({ graph: _graph, ...meta }) => meta)
+    return opts?.limit !== undefined ? items.slice(0, opts.limit) : items
+  }
+
+  async delete(id: string): Promise<SceneDeleteResult> {
+    this.scenes.delete(id)
+    return { deleted: true, hidden: false }
+  }
+
+  async rename(id: string, newName: string): Promise<SceneMeta> {
+    const rec = this.scenes.get(id)
+    if (!rec) throw new Error('not_found')
+    rec.name = newName
+    const { graph: _graph, ...meta } = rec
+    return meta
+  }
+
+  private nextTimestamp(): string {
+    this.clockTick++
+    return `2026-12-03T11:00:${String(this.clockTick).padStart(2, '0')}.000Z`
+  }
+}
+
+function parseError(result: ToolResult): ToolErrorPayload {
+  expect('isError' in result && result.isError).toBe(true)
+  return JSON.parse(result.content[0].text) as ToolErrorPayload
+}
+
+function getText(result: ToolResult): string {
+  expect('isError' in result).toBe(false)
+  return result.content[0].text
+}
+
+function assertNoInternalTerminology(text: string): void {
+  const lower = text.toLowerCase()
+  expect(lower).not.toContain('level')
+  expect(lower).not.toContain('storey')
+  expect(lower).not.toContain('parcel')
+  expect(lower).not.toContain('scene')
+  expect(text).not.toMatch(/\b(level|site|bldg|zone|wall|slab|ceil)_[A-Za-z0-9_-]+\b/)
+}
+
+function addManualZone(
+  operations: SceneOperations,
+  floorId: LevelNode['id'],
+  id: string,
+  name: string,
+  rect: { minX: number; maxX: number; minZ: number; maxZ: number },
+): void {
+  const zone: ZoneNode = {
+    id: id as ZoneNode['id'],
+    object: 'node',
+    type: 'zone',
+    name,
+    parentId: floorId,
+    visible: true,
+    polygon: [
+      [rect.minX, rect.minZ],
+      [rect.maxX, rect.minZ],
+      [rect.maxX, rect.maxZ],
+      [rect.minX, rect.maxZ],
+    ],
+    holes: [],
+    autoFromWalls: false,
+    boundaryWallIds: [],
+    boundarySeparatorIds: [],
+    spaceRole: 'room',
+    roomNumber: '',
+    enclosureStatus: 'auto',
+    floorFinish: '',
+    wallFinish: '',
+    ceilingFinish: '',
+    ceilingHeight: 3.3,
+    occupancy: '',
+    clearDimensionPolicy: 'none',
+    color: '#3b82f6',
+    metadata: {},
+  }
+  operations.createNode(zone, floorId)
+}
+
+describe('Read & Check MCP tools (Group 8 v1)', () => {
+  let bridge: SceneBridge
+  let store: MockSceneStore
+  let operations: SceneOperations
+
+  beforeEach(() => {
+    bridge = new SceneBridge({ runtime: createIsolatedSceneRuntime('read-check-test') })
+    bridge.loadDefault()
+    bridge.clearHistory()
+    store = new MockSceneStore()
+    operations = createSceneOperations({ bridge, store })
+  })
+
+  describe('view_plan', () => {
+    it('returns no_active_project and unknown_floor errors appropriately', async () => {
+      expect(parseError(await handleViewPlan(operations, {})).code).toBe('no_active_project')
+
+      await handleCreateProject(operations, { name: 'View House', lot: { width: 5, depth: 20 } })
+      expect(parseError(await handleViewPlan(operations, { floor: 3 })).code).toBe('unknown_floor')
+    })
+
+    it('renders empty message when floor has no rooms, and renders 0.25m ASCII plan with N top, S bottom, walls, room codes, and legend', async () => {
+      await handleCreateProject(operations, { name: 'Plan House', lot: { width: 5, depth: 20 } })
+
+      const emptyPlan = getText(await handleViewPlan(operations, {}))
+      expect(emptyPlan).toBe(
+        [
+          'Plan for floor 0 ("Ground floor") — Lot 5.0 x 20.0 m (1 char = 0.25 m, N = top)',
+          'No rooms on floor 0 yet. Call create_room to add one.',
+        ].join('\n'),
+      )
+
+      await handleCreateRoom(operations, {
+        name: 'Living Room',
+        bss: { width: 'full', depth: 5.0, from: 'lot south edge', gap: 3.0 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Kitchen',
+        bss: { width: 'full', depth: 4.0, north_of: 'Living Room' },
+      })
+
+      const savesBefore = store.saveCalls.length
+      const plan = getText(await handleViewPlan(operations, { floor: 0 }))
+      assertNoInternalTerminology(plan)
+      expect(store.saveCalls).toHaveLength(savesBefore)
+
+      const lines = plan.split('\n')
+      expect(lines[0]).toBe(
+        'Plan for floor 0 ("Ground floor") — Lot 5.0 x 20.0 m (1 char = 0.25 m, N = top)',
+      )
+      expect(plan).toContain('N (lot north edge)')
+      expect(plan).toContain('S (lot south edge / front gate)')
+      // 5.0 m / 0.25 m = 20 chars inside +--------------------+
+      expect(plan).toContain('+--------------------+')
+      // 20.0 m / 0.25 m = 80 interior rows
+      const gridRows = lines.filter((l) => l.startsWith('|') && l.endsWith('|'))
+      expect(gridRows).toHaveLength(80)
+      expect(gridRows[0]).toBe('|....................|') // North empty yard
+      expect(gridRows[79]).toBe('|....................|') // South 3m setback
+      expect(plan).toContain('#')
+      expect(plan).toContain('R1')
+      expect(plan).toContain('R2')
+      // R2 (Kitchen, north) appears above R1 (Living Room, south) in the ASCII grid
+      const r2Row = gridRows.findIndex((r) => r.includes('R2'))
+      const r1Row = gridRows.findIndex((r) => r.includes('R1'))
+      expect(r2Row).toBeGreaterThan(-1)
+      expect(r1Row).toBeGreaterThan(r2Row)
+
+      expect(plan).toContain('Legend:')
+      expect(plan).toContain('- R1: Living Room (4.8 x 5.0 m, 24.0 m²)')
+      expect(plan).toContain('- R2: Kitchen (4.8 x 4.0 m, 19.2 m²)')
+    })
+  })
+
+  describe('check_design', () => {
+    it('returns no_active_project and unknown_floor errors', async () => {
+      expect(parseError(await handleCheckDesign(operations, {})).code).toBe('no_active_project')
+      await handleCreateProject(operations, { name: 'Check House', lot: { width: 5, depth: 20 } })
+      expect(parseError(await handleCheckDesign(operations, { floor: 'roof' })).code).toBe(
+        'unknown_floor',
+      )
+    })
+
+    it('passes cleanly when rooms are valid, inside lot, non-overlapping, and enclosed', async () => {
+      await handleCreateProject(operations, { name: 'Clean House', lot: { width: 5, depth: 20 } })
+      await handleCreateRoom(operations, {
+        name: 'Living Room',
+        bss: { width: 'full', depth: 5.0, from: 'lot south edge', gap: 3.0 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Kitchen',
+        bss: { width: 'full', depth: 4.0, north_of: 'Living Room' },
+      })
+
+      const text = getText(await handleCheckDesign(operations, {}))
+      expect(text).toBe('Design check passed: 0 warnings.')
+    })
+
+    it('detects room_overlap, outside_lot, and open_wall without exposing Pascal IDs', async () => {
+      await handleCreateProject(operations, {
+        name: 'Broken House',
+        lot: { width: 5, depth: 20 },
+      })
+      await handleAddFloor(operations, {})
+
+      const floors = (operations.findNodes({ type: 'level' }) as LevelNode[]).sort(
+        (a, b) => a.level - b.level,
+      )
+      const floor0 = floors[0]!
+      const floor1 = floors[1]!
+
+      // 1. room_overlap on floor 0: Kitchen [-2.4..2.4, -2..2] and Bedroom 2 [-2.4..2.4, 1.75..4.75] -> 4.8 * 0.25 = 1.2 m²
+      addManualZone(operations, floor0.id, 'zone_kitchen', 'Kitchen', {
+        minX: -2.4,
+        maxX: 2.4,
+        minZ: -2,
+        maxZ: 2,
+      })
+      addManualZone(operations, floor0.id, 'zone_bed2', 'Bedroom 2', {
+        minX: -2.4,
+        maxX: 2.4,
+        minZ: 1.75,
+        maxZ: 4.75,
+      })
+
+      // 2. outside_lot on floor 0: Garage extending 0.5 m past lot south edge (z = 10.5 > 10.0)
+      addManualZone(operations, floor0.id, 'zone_garage', 'Garage', {
+        minX: -2.4,
+        maxX: 2.4,
+        minZ: 6,
+        maxZ: 10.5,
+      })
+
+      // 3. open_wall on floor 1: Bedroom 1 with a 0.3 m gap in the north wall
+      addManualZone(operations, floor1.id, 'zone_bed1', 'Bedroom 1', {
+        minX: -2.4,
+        maxX: 2.4,
+        minZ: 2,
+        maxZ: 7,
+      })
+      operations.createNode(
+        WallNode.parse({
+          id: 'wall_f1_west',
+          parentId: floor1.id,
+          start: [-2.4, 2],
+          end: [-2.4, 7],
+          thickness: 0.2,
+        }),
+        floor1.id,
+      )
+      operations.createNode(
+        WallNode.parse({
+          id: 'wall_f1_south',
+          parentId: floor1.id,
+          start: [-2.4, 7],
+          end: [2.4, 7],
+          thickness: 0.1,
+        }),
+        floor1.id,
+      )
+      operations.createNode(
+        WallNode.parse({
+          id: 'wall_f1_east',
+          parentId: floor1.id,
+          start: [2.4, 7],
+          end: [2.4, 2],
+          thickness: 0.2,
+        }),
+        floor1.id,
+      )
+      // Stops 0.3 m short of [2.4, 2]
+      operations.createNode(
+        WallNode.parse({
+          id: 'wall_f1_north_gap',
+          parentId: floor1.id,
+          start: [-2.4, 2],
+          end: [2.1, 2],
+          thickness: 0.1,
+        }),
+        floor1.id,
+      )
+
+      const reportAll = getText(await handleCheckDesign(operations, {}))
+      assertNoInternalTerminology(reportAll)
+      expect(reportAll).toContain(
+        '[room_overlap] Floor 0: "Bedroom 2" overlaps "Kitchen" by 1.2 m².',
+      )
+      expect(reportAll).toContain(
+        '[outside_lot] Floor 0: "Garage" extends 0.5 m past lot south edge.',
+      )
+      expect(reportAll).toContain('[open_wall] Floor 1: wall near "Bedroom 1" has an open end')
+      expect(reportAll).toContain('0.2 m')
+
+      // Filter to floor 1 only
+      const reportFloor1 = getText(await handleCheckDesign(operations, { floor: 1 }))
+      expect(reportFloor1).not.toContain('Floor 0')
+      expect(reportFloor1).toContain('[open_wall] Floor 1: wall near "Bedroom 1"')
+    })
+
+    it('reports warning on create_room when creating a room outside the lot or overlapping via BSS', async () => {
+      await handleCreateProject(operations, {
+        name: 'Warning Count House',
+        lot: { width: 5, depth: 20 },
+      })
+
+      await handleCreateRoom(operations, {
+        name: 'Living Room',
+        bss: { width: 'full', depth: 5, from: 'lot south edge', gap: 3 },
+      })
+
+      // Overlap Living Room [2, 7] with Kitchen [0, 4] -> 2.0 m overlap
+      const overlapRes = getText(
+        await handleCreateRoom(operations, {
+          name: 'Kitchen',
+          bss: { width: 'full', depth: 4, at: { x: 0.1, z: 6.0 } },
+        }),
+      )
+      expect(overlapRes).toContain('1 new warning. Call check_design to read it.')
+
+      const checkText = getText(await handleCheckDesign(operations, {}))
+      expect(checkText).toContain('[room_overlap]')
+      expect(checkText).toContain('overlaps')
+    })
+  })
+
+  describe('MCP protocol integration', () => {
+    it('registers view_plan and check_design cleanly without leaking Pascal terms', async () => {
+      const isolatedBridge = new SceneBridge({
+        runtime: createIsolatedSceneRuntime('read-check-e2e'),
+      })
+      isolatedBridge.loadDefault()
+      const server = createAiArchitectMcpServer({ bridge: isolatedBridge, store })
+      const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair()
+      const client = new Client({ name: 'test-client', version: '0.1.0' })
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)])
+
+      try {
+        const listed = await client.listTools()
+        const readCheckTools = listed.tools.filter((t) =>
+          ['view_plan', 'check_design'].includes(t.name),
+        )
+        expect(readCheckTools).toHaveLength(2)
+        for (const tool of readCheckTools) {
+          assertNoInternalTerminology(JSON.stringify(tool))
+        }
+
+        await client.callTool({
+          name: 'create_project',
+          arguments: { name: 'E2E ReadCheck', lot: { width: 5, depth: 20 } },
+        })
+        await client.callTool({
+          name: 'create_room',
+          arguments: {
+            name: 'Living Room',
+            bss: { width: 'full', depth: 5, from: 'lot south edge', gap: 3 },
+          },
+        })
+
+        const plan = await client.callTool({ name: 'view_plan', arguments: { floor: 0 } })
+        expect(plan.isError).toBeFalsy()
+        const planText = (plan.content as Array<{ text: string }>)[0]!.text
+        expect(planText).toContain('R1: Living Room')
+        assertNoInternalTerminology(planText)
+
+        const check = await client.callTool({ name: 'check_design', arguments: {} })
+        expect(check.isError).toBeFalsy()
+        expect((check.content as Array<{ text: string }>)[0]!.text).toBe(
+          'Design check passed: 0 warnings.',
+        )
+      } finally {
+        await client.close()
+        await server.close()
+      }
+    })
+  })
+})

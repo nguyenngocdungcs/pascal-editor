@@ -1,12 +1,16 @@
 export const GRID_STEP_M = 0.05
 export const LOT_MIN_M = 2.0
 export const LOT_MAX_M = 200.0
+export const ROOM_MIN_SIZE_M = 0.6
+export const ROOM_MAX_NAME_LENGTH = 120
+export const VIEW_PLAN_CELL_SIZE_M = 0.25
 export const FLOOR_MIN_HEIGHT_M = 2.0
 export const FLOOR_MAX_HEIGHT_M = 8.0
 export const DEFAULT_FLOOR_0_HEIGHT_M = 3.6
 export const DEFAULT_UPPER_FLOOR_HEIGHT_M = 3.3
 export const DEFAULT_ROOF_FLOOR_HEIGHT_M = 2.8
 export const DEFAULT_EXTERIOR_WALL_THICKNESS_M = 0.2
+export const DEFAULT_INTERIOR_WALL_THICKNESS_M = 0.1
 export const LOT_SOUTH_FRONT_EDGE = 2
 export const LOT_NORTH_ROTATION = 0
 

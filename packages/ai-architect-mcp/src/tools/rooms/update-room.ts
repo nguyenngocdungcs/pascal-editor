@@ -1,0 +1,711 @@
+import type { McpServer } from '@modelcontextprotocol/server'
+import {
+  type NodeChange,
+  type Point,
+  type StructurePlan,
+  setWallGeometry,
+  setZoneEdges,
+} from '@pascal-app/core'
+import { createRoom, ROOM_OPERATIONS } from '@pascal-app/core/agent-operations'
+import { isAgentRefusal } from '@pascal-app/core/agent-tools'
+import { type AnyNodeId, generateId, type WallNode, type ZoneNode } from '@pascal-app/core/schema'
+import type { SceneOperations } from '@pascal-app/mcp'
+import { z } from 'zod'
+import { type ToolResult, toolError, toolSuccess } from '../../helpers/errors'
+import { normalizeName } from '../../helpers/names'
+import {
+  DEFAULT_INTERIOR_WALL_THICKNESS_M,
+  formatNumber,
+  formatWarningsLine,
+  roundToGrid,
+} from '../../helpers/units'
+import {
+  getFloorLabel,
+  getOrderedFloors,
+  noActiveProjectError,
+  saveDraftOrRollback,
+} from '../floors/helpers'
+import { checkDesignGeometry, countNewWarnings } from '../read-check/geometry-check'
+import {
+  BssInputSchema,
+  type BssObject,
+  isPlainObject,
+  mergeBssPatch,
+  polygonBounds,
+  type Rect2D,
+  rectToPolygon,
+  resolveBssRect,
+  syncRenamedRoomInBss,
+} from './bss'
+import {
+  applyAgentOp,
+  computeRoomMetrics,
+  findRoomByName,
+  getAllProjectRooms,
+  readLotBoundsForRooms,
+  reconcileRoomBss,
+  runScopedHistoryStep,
+  suggestDuplicateRoomName,
+  syncLevelWallThicknesses,
+  unknownRoomError,
+  validateRoomName,
+} from './helpers'
+
+export type UpdateRoomInput = {
+  name: string
+  new_name?: string
+  bss?: Partial<BssObject> | Record<string, unknown>
+}
+
+type Patch = Parameters<SceneOperations['applyPatch']>[0][number]
+
+function structurePlanToPatches(changes: readonly NodeChange[]): Patch[] {
+  return changes.map((c) =>
+    c.op === 'create'
+      ? {
+          op: 'create' as const,
+          node: c.node,
+          parentId: (c.node.parentId ?? undefined) as AnyNodeId | undefined,
+        }
+      : c.op === 'update'
+        ? { op: 'update' as const, id: c.id as AnyNodeId, data: c.data }
+        : { op: 'delete' as const, id: c.id as AnyNodeId, cascade: true },
+  )
+}
+
+function applyStructurePlan(operations: SceneOperations, plan: StructurePlan): boolean {
+  if (plan.conflicts && plan.conflicts.length > 0) return false
+  if (plan.changes.length > 0) {
+    operations.applyPatch(structurePlanToPatches(plan.changes))
+  }
+  return true
+}
+
+function rectsEqual(a: Rect2D, b: Rect2D, eps = 1e-4): boolean {
+  return (
+    Math.abs(a.minX - b.minX) <= eps &&
+    Math.abs(a.maxX - b.maxX) <= eps &&
+    Math.abs(a.minZ - b.minZ) <= eps &&
+    Math.abs(a.maxZ - b.maxZ) <= eps
+  )
+}
+
+/**
+ * Find the single wall along an axis-aligned side of a rectangular room, if one exists.
+ */
+function findSingleWallOnSide(
+  walls: readonly WallNode[],
+  side: 'north' | 'south' | 'west' | 'east',
+  rect: Rect2D,
+): WallNode | null {
+  const eps = 1e-2
+  const matches = walls.filter((w) => {
+    if (Math.abs(w.curveOffset ?? 0) > eps) return false
+    if (side === 'north' || side === 'south') {
+      const targetZ = side === 'north' ? rect.minZ : rect.maxZ
+      if (Math.abs(w.start[1] - targetZ) > eps || Math.abs(w.end[1] - targetZ) > eps) return false
+      const wMinX = Math.min(w.start[0], w.end[0])
+      const wMaxX = Math.max(w.start[0], w.end[0])
+      return wMinX <= rect.maxX - eps && wMaxX >= rect.minX + eps
+    }
+    const targetX = side === 'west' ? rect.minX : rect.maxX
+    if (Math.abs(w.start[0] - targetX) > eps || Math.abs(w.end[0] - targetX) > eps) return false
+    const wMinZ = Math.min(w.start[1], w.end[1])
+    const wMaxZ = Math.max(w.start[1], w.end[1])
+    return wMinZ <= rect.maxZ - eps && wMaxZ >= rect.minZ + eps
+  })
+  if (matches.length !== 1) return null
+  const wall = matches[0]!
+  // Ensure this wall covers at least the room's full edge span (no partial stub).
+  if (side === 'north' || side === 'south') {
+    const wMinX = Math.min(wall.start[0], wall.end[0])
+    const wMaxX = Math.max(wall.start[0], wall.end[0])
+    return wMinX <= rect.minX + eps && wMaxX >= rect.maxX - eps ? wall : null
+  }
+  const wMinZ = Math.min(wall.start[1], wall.end[1])
+  const wMaxZ = Math.max(wall.start[1], wall.end[1])
+  return wMinZ <= rect.minZ + eps && wMaxZ >= rect.maxZ - eps ? wall : null
+}
+
+function tryResizeEnclosedRoomViaWalls(
+  operations: SceneOperations,
+  levelId: AnyNodeId,
+  oldRect: Rect2D,
+  targetRect: Rect2D,
+): boolean {
+  let currentRect = { ...oldRect }
+  const sides: Array<{
+    side: 'north' | 'south' | 'west' | 'east'
+    moved: boolean
+    apply: () => { wallId: string; start: Point; end: Point; nextRect: Rect2D } | null
+  }> = [
+    {
+      side: 'west',
+      moved: Math.abs(targetRect.minX - oldRect.minX) > 1e-4,
+      apply: () => {
+        const walls = operations.findNodes({ type: 'wall', parentId: levelId }) as WallNode[]
+        const wall = findSingleWallOnSide(walls, 'west', currentRect)
+        if (!wall) return null
+        const sIsMinZ = wall.start[1] <= wall.end[1]
+        const start: Point = [targetRect.minX, sIsMinZ ? currentRect.minZ : currentRect.maxZ]
+        const end: Point = [targetRect.minX, sIsMinZ ? currentRect.maxZ : currentRect.minZ]
+        return { wallId: wall.id, start, end, nextRect: { ...currentRect, minX: targetRect.minX } }
+      },
+    },
+    {
+      side: 'east',
+      moved: Math.abs(targetRect.maxX - oldRect.maxX) > 1e-4,
+      apply: () => {
+        const walls = operations.findNodes({ type: 'wall', parentId: levelId }) as WallNode[]
+        const wall = findSingleWallOnSide(walls, 'east', currentRect)
+        if (!wall) return null
+        const sIsMinZ = wall.start[1] <= wall.end[1]
+        const start: Point = [targetRect.maxX, sIsMinZ ? currentRect.minZ : currentRect.maxZ]
+        const end: Point = [targetRect.maxX, sIsMinZ ? currentRect.maxZ : currentRect.minZ]
+        return { wallId: wall.id, start, end, nextRect: { ...currentRect, maxX: targetRect.maxX } }
+      },
+    },
+    {
+      side: 'north',
+      moved: Math.abs(targetRect.minZ - oldRect.minZ) > 1e-4,
+      apply: () => {
+        const walls = operations.findNodes({ type: 'wall', parentId: levelId }) as WallNode[]
+        const wall = findSingleWallOnSide(walls, 'north', currentRect)
+        if (!wall) return null
+        const sIsMinX = wall.start[0] <= wall.end[0]
+        const start: Point = [sIsMinX ? currentRect.minX : currentRect.maxX, targetRect.minZ]
+        const end: Point = [sIsMinX ? currentRect.maxX : currentRect.minX, targetRect.minZ]
+        return { wallId: wall.id, start, end, nextRect: { ...currentRect, minZ: targetRect.minZ } }
+      },
+    },
+    {
+      side: 'south',
+      moved: Math.abs(targetRect.maxZ - oldRect.maxZ) > 1e-4,
+      apply: () => {
+        const walls = operations.findNodes({ type: 'wall', parentId: levelId }) as WallNode[]
+        const wall = findSingleWallOnSide(walls, 'south', currentRect)
+        if (!wall) return null
+        const sIsMinX = wall.start[0] <= wall.end[0]
+        const start: Point = [sIsMinX ? currentRect.minX : currentRect.maxX, targetRect.maxZ]
+        const end: Point = [sIsMinX ? currentRect.maxX : currentRect.minX, targetRect.maxZ]
+        return { wallId: wall.id, start, end, nextRect: { ...currentRect, maxZ: targetRect.maxZ } }
+      },
+    },
+  ]
+
+  for (const step of sides) {
+    if (!step.moved) continue
+    const planned = step.apply()
+    if (!planned) return false
+    try {
+      const plan = setWallGeometry(operations.getNodes(), {
+        wallId: planned.wallId,
+        start: planned.start,
+        end: planned.end,
+        mintId: (kind) => generateId(kind),
+      })
+      if (!applyStructurePlan(operations, plan)) return false
+      currentRect = planned.nextRect
+    } catch {
+      return false
+    }
+  }
+  operations.deriveStructure([levelId])
+  return true
+}
+
+function tryResizeMezzanineViaEdges(
+  operations: SceneOperations,
+  zoneId: AnyNodeId,
+  targetRect: Rect2D,
+): { ok: true } | { ok: false; message?: string; code?: string } {
+  const zone = operations.getNode(zoneId) as ZoneNode | null
+  if (!zone || zone.polygon.length !== 4) return { ok: false }
+  const poly = zone.polygon
+  const winding = Math.sign(
+    poly.reduce((sum, p, i) => {
+      const q = poly[(i + 1) % poly.length]!
+      return sum + p[0] * q[1] - q[0] * p[1]
+    }, 0),
+  )
+  if (winding === 0) return { ok: false }
+
+  for (let edgeIndex = 0; edgeIndex < 4; edgeIndex++) {
+    const start = poly[edgeIndex]!
+    const end = poly[(edgeIndex + 1) % 4]!
+    const dx = end[0] - start[0]
+    const dz = end[1] - start[1]
+    const len = Math.hypot(dx, dz)
+    if (len < 1e-6) return { ok: false }
+    // Outward normal used by resizeMezzanine is [(winding * dz) / len, -(winding * dx) / len]
+    const nx = (winding * dz) / len
+    const nz = -(winding * dx) / len
+    let delta = 0
+    if (Math.abs(nx + 1) < 1e-3 && Math.abs(nz) < 1e-3) {
+      // West edge (outward = -x): positive distance pushes west (-x)
+      delta = start[0] - targetRect.minX
+    } else if (Math.abs(nx - 1) < 1e-3 && Math.abs(nz) < 1e-3) {
+      // East edge (outward = +x): positive distance pushes east (+x)
+      delta = targetRect.maxX - start[0]
+    } else if (Math.abs(nz + 1) < 1e-3 && Math.abs(nx) < 1e-3) {
+      // North edge (outward = -z): positive distance pushes north (-z)
+      delta = start[1] - targetRect.minZ
+    } else if (Math.abs(nz - 1) < 1e-3 && Math.abs(nx) < 1e-3) {
+      // South edge (outward = +z): positive distance pushes south (+z)
+      delta = targetRect.maxZ - start[1]
+    } else {
+      return { ok: false }
+    }
+    if (Math.abs(delta) <= 1e-4) continue
+    const plan = setZoneEdges(operations.getNodes(), {
+      zoneId,
+      edgeIndex,
+      distance: delta,
+    })
+    if (plan.conflicts && plan.conflicts.length > 0) {
+      return {
+        ok: false,
+        code: plan.conflicts[0]!.code,
+        message: plan.conflicts[0]!.message,
+      }
+    }
+    applyStructurePlan(operations, plan)
+  }
+  operations.deriveStructure()
+  return { ok: true }
+}
+
+export async function handleUpdateRoom(
+  operations: SceneOperations,
+  input: UpdateRoomInput,
+): Promise<ToolResult> {
+  if (!operations.getActiveScene()) {
+    return noActiveProjectError()
+  }
+
+  const allRooms = getAllProjectRooms(operations)
+  const targetRoom = findRoomByName(allRooms, input.name)
+  if (!targetRoom) {
+    return unknownRoomError(allRooms, input.name)
+  }
+
+  const hasNewName = input.new_name !== undefined
+  const hasBssPatch = input.bss !== undefined
+  if (!hasNewName && !hasBssPatch) {
+    return toolError(
+      'nothing_to_update',
+      'No update parameters were provided.',
+      'Pass new_name and/or a non-empty bss object.',
+    )
+  }
+  if (
+    hasBssPatch &&
+    isPlainObject(input.bss) &&
+    Object.keys(input.bss).length === 0 &&
+    !hasNewName
+  ) {
+    return toolError(
+      'nothing_to_update',
+      'bss patch is empty and no new_name was provided.',
+      'Pass new_name and/or at least one bss key to update.',
+    )
+  }
+
+  let nextName = targetRoom.name
+  if (hasNewName) {
+    const validatedName = validateRoomName(input.new_name!)
+    if (!validatedName.ok) return validatedName.error
+    nextName = validatedName.name
+    if (normalizeName(nextName) !== normalizeName(targetRoom.name)) {
+      const existing = findRoomByName(allRooms, nextName)
+      if (existing) {
+        const suggested = suggestDuplicateRoomName(allRooms, nextName)
+        return toolError(
+          'duplicate_name',
+          `A room named "${existing.name}" already exists in this project.`,
+          `Choose a unique room name, such as "${suggested}".`,
+        )
+      }
+    }
+  }
+
+  const orderedFloors = getOrderedFloors(operations)
+  const targetFloor = orderedFloors.find((f) => f.id === targetRoom.parentId)
+  if (!targetFloor) {
+    return toolError(
+      'unknown_floor',
+      `Room "${targetRoom.name}" is not attached to a valid floor.`,
+      'Check the project floor structure.',
+    )
+  }
+
+  const lotBounds = readLotBoundsForRooms(operations)
+  const roomsById = new Map<string, ZoneNode>(allRooms.map((r) => [r.id, r]))
+  const currentBss = reconcileRoomBss(
+    targetRoom,
+    targetFloor,
+    orderedFloors,
+    allRooms,
+    lotBounds,
+    roomsById,
+  )
+
+  let mergedBss: BssObject = currentBss
+  let targetRect: Rect2D | null = null
+  if (hasBssPatch) {
+    const merged = mergeBssPatch(currentBss, input.bss)
+    if (!merged.ok) return merged.error
+    mergedBss = merged.bss
+
+    const resolved = resolveBssRect(mergedBss, {
+      lotBounds,
+      targetFloor,
+      orderedFloors,
+      allRooms,
+      excludeRoomId: targetRoom.id,
+    })
+    if (!resolved.ok) return resolved.error
+    targetRect = resolved.resolved.rect
+  }
+
+  const beforeWarnings = checkDesignGeometry(operations)
+  const previousGraph = operations.exportSceneGraph()
+  let activeZoneId: AnyNodeId = targetRoom.id
+
+  try {
+    if (hasNewName && normalizeName(nextName) !== normalizeName(targetRoom.name)) {
+      runScopedHistoryStep(operations, () => {
+        operations.updateNode(targetRoom.id, { name: nextName })
+        syncRenamedRoomInBss(operations, targetRoom.name, nextName)
+      })
+    }
+
+    if (hasBssPatch && targetRect) {
+      const oldRect = polygonBounds(targetRoom.polygon)
+      const oldOutdoor = targetRoom.hasCeiling === false && targetRoom.floor?.support !== 'open'
+      const oldMezzanine = targetRoom.floor?.support === 'open'
+      const newOutdoor = mergedBss.outdoor === true
+      const newMezzanine = mergedBss.mezzanine === true
+
+      const oldHost = targetRoom.hostZoneId ? roomsById.get(targetRoom.hostZoneId) : undefined
+      const sameHost =
+        !newMezzanine ||
+        (oldHost !== undefined &&
+          mergedBss.host_room !== undefined &&
+          normalizeName(oldHost.name) === normalizeName(mergedBss.host_room))
+
+      const oldW = roundToGrid(oldRect.maxX - oldRect.minX)
+      const oldD = roundToGrid(oldRect.maxZ - oldRect.minZ)
+      const newW = roundToGrid(targetRect.maxX - targetRect.minX)
+      const newD = roundToGrid(targetRect.maxZ - targetRect.minZ)
+      const sameSize = Math.abs(oldW - newW) <= 1e-4 && Math.abs(oldD - newD) <= 1e-4
+      const geometryChanged =
+        !rectsEqual(oldRect, targetRect) ||
+        oldOutdoor !== newOutdoor ||
+        oldMezzanine !== newMezzanine ||
+        !sameHost
+
+      if (geometryChanged) {
+        if (sameSize && oldOutdoor === newOutdoor && oldMezzanine === newMezzanine && sameHost) {
+          const dx = roundToGrid(targetRect.minX - oldRect.minX)
+          const dz = roundToGrid(targetRect.minZ - oldRect.minZ)
+          const moveOutcome = runScopedHistoryStep(operations, () => {
+            const res = applyAgentOp(
+              operations,
+              ROOM_OPERATIONS.move_zone,
+              { zoneId: activeZoneId, translate: [dx, dz], force: true },
+              targetFloor.id,
+            )
+            const conflicts = res.conflicts as Array<{ code: string; message: string }> | undefined
+            if (conflicts && conflicts.length > 0 && res.changes === 0) {
+              return { ok: false as const, conflict: conflicts[0]! }
+            }
+            const nextId = (res.zoneId as AnyNodeId | undefined) ?? activeZoneId
+            if (!newOutdoor && !newMezzanine) {
+              syncLevelWallThicknesses(operations, targetFloor.id, lotBounds)
+            }
+            return { ok: true as const, zoneId: nextId }
+          })
+
+          if (!moveOutcome.ok) {
+            operations.loadJSON(previousGraph)
+            return toolError(
+              'invalid_placement',
+              moveOutcome.conflict.message,
+              'Adjust the placement so the room can move cleanly.',
+            )
+          }
+          activeZoneId = moveOutcome.zoneId
+        } else if (oldMezzanine && newMezzanine && sameHost) {
+          const mezResult = runScopedHistoryStep(operations, () => {
+            const dx = roundToGrid(targetRect!.minX - oldRect.minX)
+            const dz = roundToGrid(targetRect!.minZ - oldRect.minZ)
+            // First try edge-by-edge resize on current mezzanine polygon
+            const edgeResize = tryResizeMezzanineViaEdges(operations, activeZoneId, targetRect!)
+            if (edgeResize.ok) return { ok: true as const }
+            if (edgeResize.code) {
+              return {
+                ok: false as const,
+                code: edgeResize.code,
+                message: edgeResize.message ?? 'Invalid mezzanine bounds.',
+              }
+            }
+            // Fallback: translate if needed then resize
+            if (dx !== 0 || dz !== 0) {
+              applyAgentOp(
+                operations,
+                ROOM_OPERATIONS.move_zone,
+                { zoneId: activeZoneId, translate: [dx, dz], force: true },
+                targetFloor.id,
+              )
+            }
+            return { ok: false as const, code: 'recreate' }
+          })
+
+          if (!mezResult.ok) {
+            operations.loadJSON(previousGraph)
+            if (mezResult.code !== 'recreate') {
+              const code = mezResult.code === 'too-small' ? 'invalid_size' : 'invalid_placement'
+              return toolError(
+                code,
+                mezResult.message ?? 'Could not resize mezzanine.',
+                `Keep the mezzanine inside "${mergedBss.host_room}" with area >= 1.0 m².`,
+              )
+            }
+            // Recreate mezzanine on failure to push non-axis edges
+            const hostRoom = findRoomByName(
+              allRooms.filter((r) => r.parentId === targetFloor.id),
+              mergedBss.host_room!,
+            )!
+            const recreated = runScopedHistoryStep(operations, () => {
+              if (hasNewName && normalizeName(nextName) !== normalizeName(targetRoom.name)) {
+                syncRenamedRoomInBss(operations, targetRoom.name, nextName)
+              }
+              applyAgentOp(
+                operations,
+                ROOM_OPERATIONS.delete_zone,
+                { zoneId: activeZoneId, contents: 'keep' },
+                targetFloor.id,
+              )
+              const res = applyAgentOp(
+                operations,
+                ROOM_OPERATIONS.create_mezzanine,
+                { hostZoneId: hostRoom.id, polygon: rectToPolygon(targetRect!) },
+                targetFloor.id,
+              )
+              const conflicts = res.conflicts as
+                | Array<{ code: string; message: string }>
+                | undefined
+              if (conflicts && conflicts.length > 0) {
+                return { ok: false as const, conflict: conflicts[0]! }
+              }
+              const newId = res.zoneId as AnyNodeId
+              operations.updateNode(newId, { name: nextName })
+              return { ok: true as const, zoneId: newId }
+            })
+            if (!recreated.ok) {
+              operations.loadJSON(previousGraph)
+              const code =
+                recreated.conflict.code === 'too-small' ? 'invalid_size' : 'invalid_placement'
+              return toolError(
+                code,
+                recreated.conflict.message,
+                `Keep the mezzanine inside "${hostRoom.name}" with area >= 1.0 m².`,
+              )
+            }
+            activeZoneId = recreated.zoneId
+          }
+        } else if (!oldOutdoor && !newOutdoor && !oldMezzanine && !newMezzanine) {
+          // Regular enclosed room resize: prefer Pascal setWallGeometry to preserve doors/windows/joins.
+          const resizedViaWalls = runScopedHistoryStep(operations, () => {
+            const ok = tryResizeEnclosedRoomViaWalls(
+              operations,
+              targetFloor.id,
+              oldRect,
+              targetRect!,
+            )
+            if (ok) {
+              syncLevelWallThicknesses(operations, targetFloor.id, lotBounds)
+            }
+            return ok
+          })
+
+          if (!resizedViaWalls) {
+            // Roll back partial wall resize and fall back to deleteZone + createRoom.
+            operations.loadJSON(previousGraph)
+            const recreated = runScopedHistoryStep(operations, () => {
+              if (hasNewName && normalizeName(nextName) !== normalizeName(targetRoom.name)) {
+                syncRenamedRoomInBss(operations, targetRoom.name, nextName)
+              }
+              const delRes = applyAgentOp(
+                operations,
+                ROOM_OPERATIONS.delete_zone,
+                { zoneId: targetRoom.id, contents: 'keep' },
+                targetFloor.id,
+              )
+              const delConflicts = delRes.conflicts as
+                | Array<{ code: string; message: string }>
+                | undefined
+              if (delConflicts && delConflicts.length > 0) {
+                return { ok: false as const, conflict: delConflicts[0]! }
+              }
+              const createRes = applyAgentOp(
+                operations,
+                createRoom,
+                {
+                  levelId: targetFloor.id,
+                  name: nextName,
+                  polygon: rectToPolygon(targetRect!),
+                  wallThickness: DEFAULT_INTERIOR_WALL_THICKNESS_M,
+                },
+                targetFloor.id,
+              )
+              syncLevelWallThicknesses(operations, targetFloor.id, lotBounds)
+              return { ok: true as const, zoneId: createRes.zoneId as AnyNodeId }
+            })
+            if (!recreated.ok) {
+              operations.loadJSON(previousGraph)
+              return toolError(
+                'invalid_placement',
+                recreated.conflict.message,
+                'Update adjacent rooms or move the room before resizing shared walls.',
+              )
+            }
+            activeZoneId = recreated.zoneId
+          }
+        } else {
+          // Mode changed (outdoor <-> indoor, mezzanine <-> regular) or outdoor resize
+          const recreated = runScopedHistoryStep(operations, () => {
+            if (hasNewName && normalizeName(nextName) !== normalizeName(targetRoom.name)) {
+              syncRenamedRoomInBss(operations, targetRoom.name, nextName)
+            }
+            const delRes = applyAgentOp(
+              operations,
+              ROOM_OPERATIONS.delete_zone,
+              { zoneId: targetRoom.id, contents: 'keep' },
+              targetFloor.id,
+            )
+            const delConflicts = delRes.conflicts as
+              | Array<{ code: string; message: string }>
+              | undefined
+            if (delConflicts && delConflicts.length > 0) {
+              return { ok: false as const, conflict: delConflicts[0]! }
+            }
+            if (newMezzanine) {
+              const hostRoom = findRoomByName(
+                allRooms.filter((r) => r.parentId === targetFloor.id),
+                mergedBss.host_room!,
+              )!
+              const mezRes = applyAgentOp(
+                operations,
+                ROOM_OPERATIONS.create_mezzanine,
+                { hostZoneId: hostRoom.id, polygon: rectToPolygon(targetRect!) },
+                targetFloor.id,
+              )
+              const mezConflicts = mezRes.conflicts as
+                | Array<{ code: string; message: string }>
+                | undefined
+              if (mezConflicts && mezConflicts.length > 0) {
+                return { ok: false as const, conflict: mezConflicts[0]! }
+              }
+              const newId = mezRes.zoneId as AnyNodeId
+              operations.updateNode(newId, { name: nextName })
+              return { ok: true as const, zoneId: newId }
+            }
+            const createRes = applyAgentOp(
+              operations,
+              createRoom,
+              {
+                levelId: targetFloor.id,
+                name: nextName,
+                polygon: rectToPolygon(targetRect!),
+                ...(newOutdoor
+                  ? { outdoor: true }
+                  : { wallThickness: DEFAULT_INTERIOR_WALL_THICKNESS_M }),
+              },
+              targetFloor.id,
+            )
+            if (!newOutdoor) {
+              syncLevelWallThicknesses(operations, targetFloor.id, lotBounds)
+            }
+            return { ok: true as const, zoneId: createRes.zoneId as AnyNodeId }
+          })
+
+          if (!recreated.ok) {
+            operations.loadJSON(previousGraph)
+            const code =
+              recreated.conflict.code === 'too-small' ? 'invalid_size' : 'invalid_placement'
+            return toolError(
+              code,
+              recreated.conflict.message,
+              'Adjust the updated bss parameters and try again.',
+            )
+          }
+          activeZoneId = recreated.zoneId
+        }
+      }
+
+      runScopedHistoryStep(operations, () => {
+        const current = operations.getNode(activeZoneId) as ZoneNode | null
+        if (current) {
+          operations.updateNode(activeZoneId, {
+            metadata: { ...(current.metadata ?? {}), bss: mergedBss },
+          })
+        }
+      })
+    }
+  } catch (error) {
+    operations.loadJSON(previousGraph)
+    if (isAgentRefusal(error)) {
+      const code = error.code === 'invalid_polygon' ? 'invalid_size' : 'invalid_placement'
+      return toolError(code, error.message, 'Adjust bss dimensions or placement and try again.')
+    }
+    throw error
+  }
+
+  const saveErr = await saveDraftOrRollback(operations, 'update_room', previousGraph)
+  if (saveErr) return saveErr
+
+  const afterWarnings = checkDesignGeometry(operations)
+  const newWarningsCount = countNewWarnings(beforeWarnings, afterWarnings)
+
+  const updatedZone = operations.getNode(activeZoneId) as ZoneNode | null
+  const metrics = updatedZone
+    ? computeRoomMetrics(updatedZone)
+    : {
+        width: targetRect ? roundToGrid(targetRect.maxX - targetRect.minX) : 0,
+        depth: targetRect ? roundToGrid(targetRect.maxZ - targetRect.minZ) : 0,
+        area: 0,
+      }
+  const finalBss = (updatedZone?.metadata?.bss as BssObject | undefined) ?? mergedBss
+
+  return toolSuccess(
+    [
+      `Updated "${nextName}" on ${getFloorLabel(targetFloor)}: ${formatNumber(metrics.width)} x ${formatNumber(metrics.depth)} m (${formatNumber(metrics.area)} m²).`,
+      `BSS: ${JSON.stringify(finalBss)}`,
+      formatWarningsLine(newWarningsCount),
+    ].join('\n'),
+  )
+}
+
+export function registerUpdateRoomTool(server: McpServer, operations: SceneOperations): void {
+  server.registerTool(
+    'update_room',
+    {
+      title: 'Update room',
+      description:
+        'Rename an existing room and/or patch its BSS (Building Style Sheet) configuration, automatically updating room geometry, walls, and referencing rooms.',
+      inputSchema: z.object({
+        name: z.string().describe('Current room name (case-insensitive).'),
+        new_name: z
+          .string()
+          .optional()
+          .describe('Optional new unique room name (1-120 characters).'),
+        bss: BssInputSchema.optional().describe(
+          'Partial BSS object to merge into the room configuration. Providing a new placement anchor replaces the previous anchor.',
+        ),
+      }),
+    },
+    async (args) => handleUpdateRoom(operations, args),
+  )
+}
