@@ -30,12 +30,12 @@ import {
   BssInputSchema,
   type BssObject,
   isPlainObject,
-  mergeBssPatch,
   polygonBounds,
   type Rect2D,
   rectToPolygon,
   resolveBssRect,
   syncRenamedRoomInBss,
+  validateAndNormalizeBss,
 } from './bss'
 import {
   applyAgentOp,
@@ -54,7 +54,7 @@ import {
 export type UpdateRoomInput = {
   name: string
   new_name?: string
-  bss?: Partial<BssObject> | Record<string, unknown>
+  bss?: BssObject | Record<string, unknown>
 }
 
 type Patch = Parameters<SceneOperations['applyPatch']>[0][number]
@@ -353,9 +353,9 @@ export async function handleUpdateRoom(
   let mergedBss: BssObject = currentBss
   let targetRect: Rect2D | null = null
   if (hasBssPatch) {
-    const merged = mergeBssPatch(currentBss, input.bss)
-    if (!merged.ok) return merged.error
-    mergedBss = merged.bss
+    const validated = validateAndNormalizeBss(input.bss)
+    if (!validated.ok) return validated.error
+    mergedBss = validated.bss
 
     const resolved = resolveBssRect(mergedBss, {
       lotBounds,
@@ -694,7 +694,7 @@ export function registerUpdateRoomTool(server: McpServer, operations: SceneOpera
     {
       title: 'Update room',
       description:
-        'Rename an existing room and/or patch its BSS (Building Style Sheet) configuration, automatically updating room geometry, walls, and referencing rooms.',
+        'Rename an existing room and/or replace its full BSS (Building Style Sheet) configuration (PUT semantics), automatically updating room geometry, walls, and referencing rooms.',
       inputSchema: z.object({
         name: z.string().describe('Current room name (case-insensitive).'),
         new_name: z
@@ -702,7 +702,7 @@ export function registerUpdateRoomTool(server: McpServer, operations: SceneOpera
           .optional()
           .describe('Optional new unique room name (1-120 characters).'),
         bss: BssInputSchema.optional().describe(
-          'Partial BSS object to merge into the room configuration. Providing a new placement anchor replaces the previous anchor.',
+          'Full BSS object to replace the room configuration (PUT). Read current BSS via list_rooms, edit it, and send the complete object.',
         ),
       }),
     },

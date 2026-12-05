@@ -360,11 +360,18 @@ describe('Room MCP tools (Group 3)', () => {
         maxZ: 7,
       })
 
-      // Update mezzanine size inside host room (z = [3, 7])
+      // Update mezzanine size inside host room (z = [3, 7]) using full BSS (PUT)
       const mezUpdated = getText(
         await handleUpdateRoom(operations, {
           name: 'Mezzanine Study',
-          bss: { depth: 4.0 },
+          bss: {
+            mezzanine: true,
+            host_room: 'Living Room',
+            width: 'full',
+            depth: 4.0,
+            from: 'lot south edge',
+            gap: 3.0,
+          },
         }),
       )
       expect(mezUpdated).toContain('Updated "Mezzanine Study" on floor 0: 4.8 x 4.0 m (19.2 m²).')
@@ -380,7 +387,14 @@ describe('Room MCP tools (Group 3)', () => {
         parseError(
           await handleUpdateRoom(operations, {
             name: 'Mezzanine Study',
-            bss: { depth: 7.0 },
+            bss: {
+              mezzanine: true,
+              host_room: 'Living Room',
+              width: 'full',
+              depth: 7.0,
+              from: 'lot south edge',
+              gap: 3.0,
+            },
           }),
         ).code,
       ).toBe('invalid_placement')
@@ -535,7 +549,7 @@ describe('Room MCP tools (Group 3)', () => {
   })
 
   describe('update_room', () => {
-    it('resizes a room via partial bss merge, replaces conflicting anchor when switching, and translates cleanly', async () => {
+    it('replaces full bss (PUT), drops omitted old keys like gap, and translates cleanly', async () => {
       await handleCreateProject(operations, {
         name: 'Update House',
         lot: { width: 5, depth: 20 },
@@ -545,11 +559,21 @@ describe('Room MCP tools (Group 3)', () => {
         bss: { width: 'full', depth: 5.0, from: 'lot south edge', gap: 3.0, align: 'west' },
       })
 
-      // Partial update: depth 5.0 -> 5.5
+      // Incomplete BSS missing placement anchor is rejected under PUT semantics
+      expect(
+        parseError(
+          await handleUpdateRoom(operations, {
+            name: 'Living Room',
+            bss: { depth: 5.5 },
+          }),
+        ).code,
+      ).toBe('invalid_placement')
+
+      // Full PUT update: depth 5.0 -> 5.5, keeping gap 3.0
       const resized = getText(
         await handleUpdateRoom(operations, {
           name: 'Living Room',
-          bss: { depth: 5.5 },
+          bss: { width: 'full', depth: 5.5, from: 'lot south edge', gap: 3.0, align: 'west' },
         }),
       )
       expect(resized).toContain('Updated "Living Room" on floor 0: 4.8 x 5.5 m (26.4 m²).')
@@ -562,16 +586,18 @@ describe('Room MCP tools (Group 3)', () => {
         maxZ: 7,
       })
 
-      // Pure translation via switching anchor from `from` to `at` (replaces `from`)
+      // Full PUT update omitting `gap` clears the previous gap (no stale keys carried over)
       const moved = getText(
         await handleUpdateRoom(operations, {
           name: 'Living Room',
-          bss: { at: { x: 0.1, z: 4.0 } },
+          bss: { width: 'full', depth: 5.5, at: { x: 0.1, z: 4.0 } },
         }),
       )
       expect(moved).toContain('Updated "Living Room" on floor 0: 4.8 x 5.5 m (26.4 m²).')
       const updatedBss = getRoom(operations, 'Living Room').metadata?.bss as Record<string, unknown>
       expect(updatedBss.from).toBeUndefined()
+      expect(updatedBss.gap).toBeUndefined()
+      expect(updatedBss.align).toBeUndefined()
       expect(updatedBss.at).toEqual({ x: 0.1, z: 4 })
       expect(boundsOf(getRoom(operations, 'Living Room'))).toEqual({
         minX: -2.4,
