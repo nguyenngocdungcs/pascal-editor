@@ -1,10 +1,10 @@
 import type { McpServer } from '@modelcontextprotocol/server'
 import { containsPoint } from '@pascal-app/core'
-import type { WallNode, ZoneNode } from '@pascal-app/core/schema'
+import type { DoorNode, WallNode, WindowNode, ZoneNode } from '@pascal-app/core/schema'
 import type { SceneOperations } from '@pascal-app/mcp'
 import { z } from 'zod'
 import { type ToolResult, toolSuccess } from '../../helpers/errors'
-import { formatNumber, VIEW_PLAN_CELL_SIZE_M } from '../../helpers/units'
+import { formatNumber, roundToGrid, VIEW_PLAN_CELL_SIZE_M } from '../../helpers/units'
 import {
   type FloorTarget,
   getFloorDisplayName,
@@ -111,6 +111,104 @@ export async function handleViewPlan(
     }
   }
 
+  // 2b. Overlay doors ('D') and windows ('W') onto wall '#' cells
+  const wallMap = new Map<string, WallNode>(floorWalls.map((w) => [w.id, w]))
+  const allDoors = operations.findNodes({ type: 'door' }) as DoorNode[]
+  const allWindows = operations.findNodes({ type: 'window' }) as WindowNode[]
+  const floorOpenings: Array<DoorNode | WindowNode> = [
+    ...allDoors.filter((d) => wallMap.has(d.parentId ?? d.wallId ?? '')),
+    ...allWindows.filter((w) => wallMap.has(w.parentId ?? w.wallId ?? '')),
+  ].sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''))
+
+  const openingLegendLines: string[] = []
+  for (const opening of floorOpenings) {
+    const wall = wallMap.get(opening.parentId ?? opening.wallId ?? '')
+    if (!wall) continue
+    const dx = wall.end[0] - wall.start[0]
+    const dz = wall.end[1] - wall.start[1]
+    const wallLength = Math.hypot(dx, dz)
+    if (wallLength <= 1e-6) continue
+    const ux = dx / wallLength
+    const uz = dz / wallLength
+    const localX = opening.position[0]
+    const halfW = Math.max(0, opening.width / 2)
+    const spanStart = localX - halfW
+    const spanEnd = localX + halfW
+    const glyph = opening.type === 'door' ? 'D' : 'W'
+
+    let marked = false
+    const insetStart = spanStart + 0.01
+    const insetEnd = spanEnd - 0.01
+    if (insetEnd >= insetStart) {
+      const spanLen = insetEnd - insetStart
+      const steps = Math.max(1, Math.ceil(spanLen / 0.05))
+      for (let i = 0; i <= steps; i++) {
+        const s = insetStart + (spanLen * i) / steps
+        const x = wall.start[0] + ux * s
+        const z = wall.start[1] + uz * s
+        if (
+          x < lotBounds.minX - 0.1 ||
+          x > lotBounds.maxX + 0.1 ||
+          z < lotBounds.minZ - 0.1 ||
+          z > lotBounds.maxZ + 0.1
+        ) {
+          continue
+        }
+        const c = clamp(
+          Math.floor((x - lotBounds.minX + 1e-6) / VIEW_PLAN_CELL_SIZE_M),
+          0,
+          cols - 1,
+        )
+        const r = clamp(
+          Math.floor((z - lotBounds.minZ + 1e-6) / VIEW_PLAN_CELL_SIZE_M),
+          0,
+          rows - 1,
+        )
+        grid[r]![c] = glyph
+        marked = true
+      }
+    }
+    if (!marked) {
+      const cx = wall.start[0] + ux * localX
+      const cz = wall.start[1] + uz * localX
+      if (
+        cx >= lotBounds.minX - 0.1 &&
+        cx <= lotBounds.maxX + 0.1 &&
+        cz >= lotBounds.minZ - 0.1 &&
+        cz <= lotBounds.maxZ + 0.1
+      ) {
+        const c = clamp(
+          Math.floor((cx - lotBounds.minX + 1e-6) / VIEW_PLAN_CELL_SIZE_M),
+          0,
+          cols - 1,
+        )
+        const r = clamp(
+          Math.floor((cz - lotBounds.minZ + 1e-6) / VIEW_PLAN_CELL_SIZE_M),
+          0,
+          rows - 1,
+        )
+        grid[r]![c] = glyph
+      }
+    }
+
+    if (opening.type === 'door') {
+      const typeStr =
+        opening.openingKind === 'opening'
+          ? opening.doorType === 'hinged'
+            ? 'opening'
+            : `${opening.doorType}, opening`
+          : opening.doorType
+      openingLegendLines.push(
+        `- D: ${opening.name} (${typeStr}, ${formatNumber(roundToGrid(opening.width))} x ${formatNumber(roundToGrid(opening.height))} m)`,
+      )
+    } else {
+      const sill = roundToGrid(Math.max(0, opening.position[1] - opening.height / 2))
+      openingLegendLines.push(
+        `- W: ${opening.name} (${opening.windowType}, ${formatNumber(roundToGrid(opening.width))} x ${formatNumber(roundToGrid(opening.height))} m, sill ${formatNumber(sill)} m)`,
+      )
+    }
+  }
+
   // 3. Place room codes R1, R2, ... centered inside each room
   const legendLines: string[] = []
   floorRooms.forEach((room, index) => {
@@ -140,7 +238,8 @@ export async function handleViewPlan(
     const canPlaceAt = (r: number, startC: number): boolean => {
       if (r < 0 || r >= rows || startC < 0 || startC + code.length > cols) return false
       for (let k = 0; k < code.length; k++) {
-        if (grid[r]![startC + k] === '#') return false
+        const cell = grid[r]![startC + k]
+        if (cell === '#' || cell === 'D' || cell === 'W') return false
       }
       return true
     }
@@ -181,6 +280,10 @@ export async function handleViewPlan(
     planLines.push('', 'Legend:', ...legendLines)
   }
 
+  if (openingLegendLines.length > 0) {
+    planLines.push('', 'Openings:', ...openingLegendLines)
+  }
+
   return toolSuccess(planLines.join('\n'))
 }
 
@@ -190,7 +293,7 @@ export function registerViewPlanTool(server: McpServer, operations: SceneOperati
     {
       title: 'View floor plan',
       description:
-        'Render an ASCII 2D floor plan of a floor (1 char = 0.25 m, north at top, south/street at bottom) with lot border, walls (#), empty space (.), room codes, and legend.',
+        'Render an ASCII 2D floor plan of a floor (1 char = 0.25 m, north at top, south/street at bottom) with lot border, walls (#), doors (D), windows (W), empty space (.), room codes, and legend.',
       inputSchema: z.object({
         floor: z
           .union([z.number().int(), z.literal('roof')])

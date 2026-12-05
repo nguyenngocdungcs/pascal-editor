@@ -1,5 +1,6 @@
-import { area, findOpenWallEnds, intersection } from '@pascal-app/core'
-import type { LevelNode, WallNode, ZoneNode } from '@pascal-app/core/schema'
+import { area, checkOpeningWithinWall, findOpenWallEnds, intersection } from '@pascal-app/core'
+import { wallResolvedHeight } from '@pascal-app/core/agent-operations'
+import type { DoorNode, LevelNode, WallNode, WindowNode, ZoneNode } from '@pascal-app/core/schema'
 import type { SceneOperations } from '@pascal-app/mcp'
 import { getSiteNode } from '../../helpers/scene'
 import { DEFAULT_INTERIOR_WALL_THICKNESS_M, formatNumber } from '../../helpers/units'
@@ -20,7 +21,12 @@ import {
   validateAndNormalizeBss,
 } from '../rooms/bss'
 
-export type GeometryWarningCode = 'room_overlap' | 'outside_lot' | 'open_wall'
+export type GeometryWarningCode =
+  | 'room_overlap'
+  | 'outside_lot'
+  | 'open_wall'
+  | 'opening_out_of_bounds'
+  | 'opening_overlap'
 
 export type GeometryWarning = {
   code: GeometryWarningCode
@@ -105,6 +111,9 @@ export function checkDesignGeometry(
   const nodes = operations.getNodes()
   const allRooms = operations.findNodes({ type: 'zone' }) as ZoneNode[]
   const allWalls = operations.findNodes({ type: 'wall' }) as WallNode[]
+  const allDoors = operations.findNodes({ type: 'door' }) as DoorNode[]
+  const allWindows = operations.findNodes({ type: 'window' }) as WindowNode[]
+  const allOpenings: Array<DoorNode | WindowNode> = [...allDoors, ...allWindows]
   const lotBounds = readSiteBounds(operations)
   const warnings: GeometryWarning[] = []
 
@@ -264,6 +273,72 @@ export function checkDesignGeometry(
         floorLabel: floorTitle,
         message: `${floorTitle}: ${subject} has an open end${gapSuffix}.`,
       })
+    }
+
+    // 4 & 5. opening_out_of_bounds & opening_overlap
+    const wallMap = new Map<string, WallNode>(floorWalls.map((w) => [w.id, w]))
+    const openingsByWall = new Map<string, Array<DoorNode | WindowNode>>()
+    for (const opening of allOpenings) {
+      const hostId = opening.parentId ?? opening.wallId
+      if (!hostId || !wallMap.has(hostId)) continue
+      const list = openingsByWall.get(hostId)
+      if (list) list.push(opening)
+      else openingsByWall.set(hostId, [opening])
+    }
+
+    for (const [wallId, wallOpenings] of openingsByWall) {
+      const wall = wallMap.get(wallId)!
+      const wallHeight = wallResolvedHeight(nodes, wall)
+      const sorted = [...wallOpenings].sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''))
+
+      for (const opening of sorted) {
+        const openingName = opening.name?.trim() ? opening.name : opening.type
+        const issues = checkOpeningWithinWall(opening, wall, wallHeight)
+        for (const issue of issues) {
+          if (issue.kind === 'along_wall') {
+            warnings.push({
+              code: 'opening_out_of_bounds',
+              floorLabel: floorTitle,
+              message: `${floorTitle}: "${openingName}" extends outside its wall (spans ${formatNumber(Number(issue.from.toFixed(2)))} to ${formatNumber(Number(issue.to.toFixed(2)))} m on a ${formatNumber(Number(issue.wallLength.toFixed(2)))} m wall).`,
+            })
+          } else {
+            warnings.push({
+              code: 'opening_out_of_bounds',
+              floorLabel: floorTitle,
+              message: `${floorTitle}: "${openingName}" exceeds its wall height (${formatNumber(Number(issue.bottom.toFixed(2)))} to ${formatNumber(Number(issue.top.toFixed(2)))} m on a ${formatNumber(Number(issue.wallHeight.toFixed(2)))} m wall).`,
+            })
+          }
+        }
+      }
+
+      for (let i = 0; i < sorted.length; i++) {
+        for (let j = i + 1; j < sorted.length; j++) {
+          const a = sorted[i]!
+          const b = sorted[j]!
+          const aLeft = a.position[0] - a.width / 2
+          const aRight = a.position[0] + a.width / 2
+          const aBottom = a.position[1] - a.height / 2
+          const aTop = a.position[1] + a.height / 2
+          const bLeft = b.position[0] - b.width / 2
+          const bRight = b.position[0] + b.width / 2
+          const bBottom = b.position[1] - b.height / 2
+          const bTop = b.position[1] + b.height / 2
+          if (
+            aLeft < bRight - 1e-3 &&
+            aRight > bLeft + 1e-3 &&
+            aBottom < bTop - 1e-3 &&
+            aTop > bBottom + 1e-3
+          ) {
+            const aName = a.name?.trim() ? a.name : a.type
+            const bName = b.name?.trim() ? b.name : b.type
+            warnings.push({
+              code: 'opening_overlap',
+              floorLabel: floorTitle,
+              message: `${floorTitle}: "${bName}" overlaps "${aName}" on the same wall.`,
+            })
+          }
+        }
+      }
     }
   }
 

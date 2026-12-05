@@ -3,7 +3,14 @@ import '../../shims'
 
 import { beforeEach, describe, expect, it } from 'bun:test'
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client'
-import { type LevelNode, WallNode, type ZoneNode } from '@pascal-app/core/schema'
+import {
+  type AnyNodeId,
+  type DoorNode,
+  type LevelNode,
+  WallNode,
+  WindowNode,
+  type ZoneNode,
+} from '@pascal-app/core/schema'
 import { createSceneOperations, SceneBridge, type SceneOperations } from '@pascal-app/mcp'
 import type {
   ProjectCreateOptions,
@@ -19,6 +26,7 @@ import type { ToolErrorPayload, ToolResult } from '../../helpers/errors'
 import { createIsolatedSceneRuntime } from '../../helpers/scene'
 import { createAiArchitectMcpServer } from '../../server'
 import { handleAddFloor } from '../floors'
+import { handleCreateOpening } from '../openings'
 import { handleCreateProject } from '../project-lot'
 import { handleCreateRoom } from '../rooms'
 import { handleCheckDesign, handleViewPlan } from './index'
@@ -431,6 +439,149 @@ describe('Read & Check MCP tools (Group 8 v1)', () => {
       const checkText = getText(await handleCheckDesign(operations, {}))
       expect(checkText).toContain('[room_overlap]')
       expect(checkText).toContain('overlaps')
+    })
+  })
+
+  describe('view_plan & check_design (Group 8 v2)', () => {
+    it('renders D and W on walls and adds Openings legend in view_plan', async () => {
+      await handleCreateProject(operations, { name: 'Plan v2 House', lot: { width: 5, depth: 20 } })
+      await handleCreateRoom(operations, {
+        name: 'Living Room',
+        bss: { width: 'full', depth: 5.0, from: 'lot south edge', gap: 3.0 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Kitchen',
+        bss: { width: 'full', depth: 4.0, north_of: 'Living Room' },
+      })
+
+      getText(
+        await handleCreateOpening(operations, {
+          kind: 'door',
+          bss: { on: 'Living Room / south', width: 1.8, height: 2.2, type: 'double' },
+        }),
+      )
+      getText(
+        await handleCreateOpening(operations, {
+          kind: 'window',
+          bss: { on: 'Kitchen / north', width: 1.2, height: 1.4, sill: 0.9, type: 'sliding' },
+        }),
+      )
+      // Also add a narrow 0.3 m window on east wall to ensure minimum 1-char rendering
+      getText(
+        await handleCreateOpening(operations, {
+          kind: 'window',
+          bss: { on: 'Living Room / east', width: 0.3, height: 1.0, sill: 1.0 },
+        }),
+      )
+
+      const plan = getText(await handleViewPlan(operations, { floor: 0 }))
+      assertNoInternalTerminology(plan)
+      expect(plan).toContain('D')
+      expect(plan).toContain('W')
+      expect(plan).toContain('Openings:')
+      expect(plan).toContain('- D: Living Room / south door 1 (double, 1.8 x 2.2 m)')
+      expect(plan).toContain('- W: Kitchen / north window 1 (sliding, 1.2 x 1.4 m, sill 0.9 m)')
+      expect(plan).toContain('- W: Living Room / east window 1 (fixed, 0.3 x 1.0 m, sill 1.0 m)')
+
+      // Verify D appears on south wall row (z = 7.0 -> row (7 - (-10))/0.25 = 68)
+      const gridRows = plan.split('\n').filter((l) => l.startsWith('|') && l.endsWith('|'))
+      expect(gridRows[68]).toContain('D')
+      // Verify W appears on Kitchen north wall row (z = -2.0 -> row (-2 - (-10))/0.25 = 32)
+      expect(gridRows[32]).toContain('W')
+    })
+
+    it('detects opening_out_of_bounds (horizontal & vertical) and opening_overlap without exposing Pascal IDs', async () => {
+      await handleCreateProject(operations, {
+        name: 'Check v2 House',
+        lot: { width: 5, depth: 20 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Living Room',
+        bss: { width: 'full', depth: 5.0, from: 'lot south edge', gap: 3.0 },
+      })
+
+      getText(
+        await handleCreateOpening(operations, {
+          kind: 'door',
+          bss: { on: 'Living Room / south', width: 0.9, height: 2.2 },
+        }),
+      )
+
+      const door = (operations.findNodes({ type: 'door' }) as DoorNode[])[0]!
+      const southWall = operations.getNode(door.parentId as AnyNodeId) as WallNode
+
+      // 1. Move door out of wall horizontally (spans -0.15 to 0.75 m)
+      operations.updateNode(door.id, { position: [0.3, 1.1, 0] })
+
+      // 2. Add a window overlapping vertically/horizontally on the same wall, plus a tall window
+      // loaded in the graph to verify vertical opening_out_of_bounds detection
+      operations.createNode(
+        WindowNode.parse({
+          id: 'window_overlap_test',
+          name: 'Living Room / south window 1',
+          parentId: southWall.id,
+          wallId: southWall.id,
+          position: [0.5, 1.5, 0],
+          width: 1.0,
+          height: 1.4,
+        }),
+        southWall.id,
+      )
+      operations.createNode(
+        WindowNode.parse({
+          id: 'window_tall_test',
+          name: 'Living Room / south window 2',
+          parentId: southWall.id,
+          wallId: southWall.id,
+          position: [3.5, 1.5, 0],
+          width: 1.0,
+          height: 1.4,
+        }),
+        southWall.id,
+      )
+      const graph = operations.exportSceneGraph()
+      const tallWin = graph.nodes['window_tall_test' as keyof typeof graph.nodes] as WindowNode
+      tallWin.position = [3.5, 3.2, 0] // top = 3.9 > 3.6 m wall height
+      operations.loadJSON(graph)
+
+      const report = getText(await handleCheckDesign(operations, { floor: 0 }))
+      assertNoInternalTerminology(report)
+      expect(report).toContain(
+        '[opening_out_of_bounds] Floor 0: "Living Room / south door 1" extends outside its wall',
+      )
+      expect(report).toContain(
+        '[opening_out_of_bounds] Floor 0: "Living Room / south window 2" exceeds its wall height',
+      )
+      expect(report).toContain(
+        '[opening_overlap] Floor 0: "Living Room / south window 1" overlaps "Living Room / south door 1" on the same wall.',
+      )
+      // window 2 at x=3.5 does not overlap window 1 (x=0.5) or door (x=0.3)
+      expect(report).not.toContain('"Living Room / south window 2" overlaps')
+    })
+
+    it('does not report opening_overlap when two openings on the same wall are separated vertically or horizontally', async () => {
+      await handleCreateProject(operations, { name: 'Stacked House', lot: { width: 5, depth: 20 } })
+      await handleCreateRoom(operations, {
+        name: 'Living Room',
+        bss: { width: 'full', depth: 5.0, from: 'lot south edge', gap: 3.0 },
+      })
+
+      getText(
+        await handleCreateOpening(operations, {
+          kind: 'window',
+          bss: { on: 'Living Room / south', width: 1.2, height: 1.0, sill: 0.5, align: 'center' },
+        }),
+      )
+      getText(
+        await handleCreateOpening(operations, {
+          kind: 'window',
+          bss: { on: 'Living Room / south', width: 1.2, height: 0.8, sill: 2.0, align: 'center' },
+        }),
+      )
+
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
     })
   })
 

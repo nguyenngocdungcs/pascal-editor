@@ -50,7 +50,7 @@ export function registerCheckDesignTool(server: McpServer, operations: SceneOper
     {
       title: 'Check design',
       description:
-        'Run geometric checks (room overlaps, outside-lot bounds, open wall ends) on the active project or a single floor and report factual warnings.',
+        'Run geometric checks (room overlaps, outside-lot bounds, open wall ends, opening bounds, opening overlaps) on the active project or a single floor and report factual warnings.',
       inputSchema: z.object({
         floor: z
           .union([z.number().int(), z.literal('roof')])

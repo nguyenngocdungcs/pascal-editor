@@ -25,6 +25,7 @@ import {
   noActiveProjectError,
   saveDraftOrRollback,
 } from '../floors/helpers'
+import { syncRenamedRoomInOpenings } from '../openings/helpers'
 import { checkDesignGeometry, countNewWarnings } from '../read-check/geometry-check'
 import {
   BssInputSchema,
@@ -378,6 +379,7 @@ export async function handleUpdateRoom(
       runScopedHistoryStep(operations, () => {
         operations.updateNode(targetRoom.id, { name: nextName })
         syncRenamedRoomInBss(operations, targetRoom.name, nextName)
+        syncRenamedRoomInOpenings(operations, targetRoom.name, nextName)
       })
     }
 
@@ -481,6 +483,7 @@ export async function handleUpdateRoom(
             const recreated = runScopedHistoryStep(operations, () => {
               if (hasNewName && normalizeName(nextName) !== normalizeName(targetRoom.name)) {
                 syncRenamedRoomInBss(operations, targetRoom.name, nextName)
+                syncRenamedRoomInOpenings(operations, targetRoom.name, nextName)
               }
               applyAgentOp(
                 operations,
@@ -543,6 +546,7 @@ export async function handleUpdateRoom(
             const recreated = runScopedHistoryStep(operations, () => {
               if (hasNewName && normalizeName(nextName) !== normalizeName(targetRoom.name)) {
                 syncRenamedRoomInBss(operations, targetRoom.name, nextName)
+                syncRenamedRoomInOpenings(operations, targetRoom.name, nextName)
               }
               const delRes = applyAgentOp(
                 operations,
@@ -585,6 +589,7 @@ export async function handleUpdateRoom(
           const recreated = runScopedHistoryStep(operations, () => {
             if (hasNewName && normalizeName(nextName) !== normalizeName(targetRoom.name)) {
               syncRenamedRoomInBss(operations, targetRoom.name, nextName)
+              syncRenamedRoomInOpenings(operations, targetRoom.name, nextName)
             }
             const delRes = applyAgentOp(
               operations,

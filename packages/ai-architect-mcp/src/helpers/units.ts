@@ -13,6 +13,13 @@ export const DEFAULT_EXTERIOR_WALL_THICKNESS_M = 0.2
 export const DEFAULT_INTERIOR_WALL_THICKNESS_M = 0.1
 export const LOT_SOUTH_FRONT_EDGE = 2
 export const LOT_NORTH_ROTATION = 0
+export const OPENING_MIN_SIZE_M = 0.3
+export const DEFAULT_DOOR_WIDTH_M = 0.9
+export const DEFAULT_DOOR_HEIGHT_M = 2.2
+export const DEFAULT_WINDOW_WIDTH_M = 1.2
+export const DEFAULT_WINDOW_HEIGHT_M = 1.4
+export const DEFAULT_WINDOW_SILL_M = 0.9
+export const DEFAULT_EDGE_ALIGN_OFFSET_M = 0.2
 
 /**
  * Round a length in meters to the nearest 0.05 m multiple,
