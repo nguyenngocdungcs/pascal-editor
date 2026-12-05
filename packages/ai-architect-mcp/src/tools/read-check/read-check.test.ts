@@ -244,6 +244,43 @@ describe('Read & Check MCP tools (Group 8 v1)', () => {
       expect(plan).toContain('- R1: Living Room (4.8 x 5.0 m, 24.0 m²)')
       expect(plan).toContain('- R2: Kitchen (4.8 x 4.0 m, 19.2 m²)')
     })
+
+    it('renders open_sides separator as an open gap without # while keeping adjacent wall as # and 0 warnings', async () => {
+      await handleCreateProject(operations, {
+        name: 'Open Plan House',
+        lot: { width: 5, depth: 20 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Sảnh thang',
+        bss: { width: 'full', depth: 3.0, from: 'lot south edge', gap: 3.0 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Phòng ngủ 4',
+        bss: { width: 3.8, depth: 3.0, north_of: 'Sảnh thang', align: 'west' },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Hành lang sau 2',
+        bss: {
+          width: 1.0,
+          depth: 3.0,
+          north_of: 'Sảnh thang',
+          align: 'east',
+          open_sides: ['south'],
+        },
+      })
+
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+
+      const plan = getText(await handleViewPlan(operations, { floor: 0 }))
+      const gridRows = plan.split('\n').filter((l) => l.startsWith('|') && l.endsWith('|'))
+      // Row at z = 4.0 m (south boundary of Phòng ngủ 4 & Hành lang sau 2):
+      // y = -10.0 to 10.0 -> (4.0 - (-10.0)) / 0.25 = row 56.
+      // Cols inside |...|: 0..15 (x = -2.4..1.4) are '#', cols 16..18 (1.0 m open passage) are ' ', col 19 (x = 2.4) is '#'.
+      const sharedRow = gridRows[56]!
+      expect(sharedRow).toBe('|################   #|')
+    })
   })
 
   describe('check_design', () => {

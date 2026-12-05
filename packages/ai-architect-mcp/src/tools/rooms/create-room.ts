@@ -35,6 +35,7 @@ import {
   readLotBoundsForRooms,
   runScopedHistoryStep,
   suggestDuplicateRoomName,
+  syncLevelOpenSides,
   syncLevelWallThicknesses,
   validateRoomName,
 } from './helpers'
@@ -161,6 +162,7 @@ export async function handleCreateRoom(
         if (!bss.outdoor) {
           syncLevelWallThicknesses(operations, targetFloor.id, lotBounds)
         }
+        syncLevelOpenSides(operations, targetFloor.id, lotBounds)
       })
     }
   } catch (error) {
@@ -227,7 +229,7 @@ export function registerCreateRoomTool(server: McpServer, operations: SceneOpera
           .optional()
           .describe('Target floor index (0, 1, ...) or "roof". Defaults to 0.'),
         bss: BssInputSchema.describe(
-          'Building Style Sheet object specifying width, depth, placement anchor (north_of/south_of/east_of/west_of, from, above, or at), optional gap, align, outdoor, mezzanine, and host_room.',
+          'Building Style Sheet object specifying width, depth, placement anchor (north_of/south_of/east_of/west_of, from, above, or at), optional gap, align, outdoor, open_sides, mezzanine, and host_room.',
         ),
       }),
     },

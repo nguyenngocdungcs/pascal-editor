@@ -3,7 +3,13 @@ import '../../shims'
 
 import { beforeEach, describe, expect, it } from 'bun:test'
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client'
-import type { WallNode, ZoneNode } from '@pascal-app/core/schema'
+import type {
+  CeilingNode,
+  SeparatorNode,
+  SlabNode,
+  WallNode,
+  ZoneNode,
+} from '@pascal-app/core/schema'
 import { createSceneOperations, SceneBridge, type SceneOperations } from '@pascal-app/mcp'
 import type {
   ProjectCreateOptions,
@@ -20,6 +26,7 @@ import { createIsolatedSceneRuntime } from '../../helpers/scene'
 import { createAiArchitectMcpServer } from '../../server'
 import { handleAddFloor } from '../floors'
 import { handleCreateProject } from '../project-lot'
+import { handleCheckDesign } from '../read-check'
 import { handleCreateRoom, handleListRooms, handleRemoveRoom, handleUpdateRoom } from './index'
 
 class MockSceneStore implements SceneStore {
@@ -786,6 +793,259 @@ describe('Room MCP tools (Group 3)', () => {
       // Kitchen and Bedroom 1 now fall back to computed `at` + `width` + `depth`
       expect(afterDeleteText).toContain('"at":{"x":0.1,"z":8}')
       expect(afterDeleteText).toContain('"at":{"x":0.1,"z":3}')
+    })
+  })
+
+  describe('open_sides', () => {
+    it('splits a shared 4.8 m wall into a 3.8 m wall and 1.0 m separator, keeping distinct rooms with floors/ceilings and 0 warnings', async () => {
+      await handleCreateProject(operations, {
+        name: 'Open Sides House',
+        lot: { width: 5, depth: 20 },
+      })
+
+      await handleCreateRoom(operations, {
+        name: 'Sảnh thang',
+        bss: { width: 'full', depth: 3.0, from: 'lot south edge', gap: 3.0 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Phòng ngủ 4',
+        bss: { width: 3.8, depth: 3.0, north_of: 'Sảnh thang', align: 'west' },
+      })
+      const hallText = getText(
+        await handleCreateRoom(operations, {
+          name: 'Hành lang sau 2',
+          bss: {
+            width: 1.0,
+            depth: 3.0,
+            north_of: 'Sảnh thang',
+            align: 'east',
+            open_sides: ['SOUTH', 'south'],
+          },
+        }),
+      )
+      expect(hallText).toContain('"open_sides":["south"]')
+      expect(hallText).toContain('0 new warnings.')
+
+      const walls = operations.findNodes({ type: 'wall' }) as WallNode[]
+      const seps = operations.findNodes({ type: 'separator' }) as SeparatorNode[]
+      expect(seps).toHaveLength(1)
+      const sepMinX = Math.min(seps[0]!.start[0], seps[0]!.end[0])
+      const sepMaxX = Math.max(seps[0]!.start[0], seps[0]!.end[0])
+      expect(sepMinX).toBeCloseTo(1.4, 3)
+      expect(sepMaxX).toBeCloseTo(2.4, 3)
+      expect(seps[0]!.start[1]).toBeCloseTo(4.0, 3)
+      expect(seps[0]!.end[1]).toBeCloseTo(4.0, 3)
+
+      // 3.8 m wall along z = 4.0 remains a WallNode for Phòng ngủ 4
+      const sharedWalls = walls.filter(
+        (w) => Math.abs(w.start[1] - 4.0) < 1e-2 && Math.abs(w.end[1] - 4.0) < 1e-2,
+      )
+      expect(sharedWalls).toHaveLength(1)
+      const wMinX = Math.min(sharedWalls[0]!.start[0], sharedWalls[0]!.end[0])
+      const wMaxX = Math.max(sharedWalls[0]!.start[0], sharedWalls[0]!.end[0])
+      expect(wMinX).toBeCloseTo(-2.4, 3)
+      expect(wMaxX).toBeCloseTo(1.4, 3)
+
+      // All 3 rooms remain distinct ZoneNodes with slabs and ceilings
+      const zones = operations.findNodes({ type: 'zone' }) as ZoneNode[]
+      expect(zones).toHaveLength(3)
+      const ceilings = operations.findNodes({ type: 'ceiling' }) as CeilingNode[]
+      expect(ceilings).toHaveLength(3)
+      const slabs = operations.findNodes({ type: 'slab' }) as SlabNode[]
+      const slabZoneIds = new Set(slabs.flatMap((s) => s.zoneIds ?? []))
+      for (const z of zones) {
+        expect(slabZoneIds.has(z.id)).toBe(true)
+        expect(ceilings.some((c) => c.zoneId === z.id)).toBe(true)
+      }
+
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+    })
+
+    it('preserves open_sides separator when adjacent room is updated or created later', async () => {
+      await handleCreateProject(operations, {
+        name: 'Shared Edge Order',
+        lot: { width: 5, depth: 20 },
+      })
+
+      // Create hallway with open_sides first, then adjacent room later
+      await handleCreateRoom(operations, {
+        name: 'Hành lang sau 2',
+        bss: { width: 1.0, depth: 3.0, at: { x: 3.9, z: 6.0 }, open_sides: ['south'] },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Phòng ngủ 4',
+        bss: { width: 3.8, depth: 3.0, west_of: 'Hành lang sau 2', align: 'south' },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Sảnh thang',
+        bss: { width: 'full', depth: 3.0, south_of: 'Phòng ngủ 4', align: 'west' },
+      })
+
+      let seps = operations.findNodes({ type: 'separator' }) as SeparatorNode[]
+      expect(seps).toHaveLength(1)
+      expect(Math.min(seps[0]!.start[0], seps[0]!.end[0])).toBeCloseTo(1.4, 3)
+      expect(Math.max(seps[0]!.start[0], seps[0]!.end[0])).toBeCloseTo(2.4, 3)
+
+      // Update adjacent room Sảnh thang (increase depth 3.0 -> 3.5) -> hallway's south edge stays open
+      const updated = getText(
+        await handleUpdateRoom(operations, {
+          name: 'Sảnh thang',
+          bss: { width: 'full', depth: 3.5, south_of: 'Phòng ngủ 4', align: 'west' },
+        }),
+      )
+      expect(updated).toContain('0 new warnings.')
+
+      seps = operations.findNodes({ type: 'separator' }) as SeparatorNode[]
+      expect(seps).toHaveLength(1)
+      expect(Math.min(seps[0]!.start[0], seps[0]!.end[0])).toBeCloseTo(1.4, 3)
+      expect(Math.max(seps[0]!.start[0], seps[0]!.end[0])).toBeCloseTo(2.4, 3)
+      expect(seps[0]!.start[1]).toBeCloseTo(4.0, 3)
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+    })
+
+    it('adds and removes open_sides via update_room (PUT) cleanly', async () => {
+      await handleCreateProject(operations, {
+        name: 'Toggle Open Sides',
+        lot: { width: 5, depth: 20 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Sảnh thang',
+        bss: { width: 'full', depth: 3.0, from: 'lot south edge', gap: 3.0 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Phòng ngủ 4',
+        bss: { width: 3.8, depth: 3.0, north_of: 'Sảnh thang', align: 'west' },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Hành lang sau 2',
+        bss: { width: 1.0, depth: 3.0, north_of: 'Sảnh thang', align: 'east' },
+      })
+
+      expect(operations.findNodes({ type: 'separator' })).toHaveLength(0)
+
+      // Add open_sides: ["south"]
+      const opened = getText(
+        await handleUpdateRoom(operations, {
+          name: 'Hành lang sau 2',
+          bss: {
+            width: 1.0,
+            depth: 3.0,
+            north_of: 'Sảnh thang',
+            align: 'east',
+            open_sides: ['south'],
+          },
+        }),
+      )
+      expect(opened).toContain('"open_sides":["south"]')
+      expect(operations.findNodes({ type: 'separator' })).toHaveLength(1)
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+
+      // Remove open_sides in PUT update -> wall is restored and separator removed
+      const closed = getText(
+        await handleUpdateRoom(operations, {
+          name: 'Hành lang sau 2',
+          bss: {
+            width: 1.0,
+            depth: 3.0,
+            north_of: 'Sảnh thang',
+            align: 'east',
+          },
+        }),
+      )
+      expect(closed).not.toContain('open_sides')
+      expect(operations.findNodes({ type: 'separator' })).toHaveLength(0)
+
+      const wallsAtZ4 = (operations.findNodes({ type: 'wall' }) as WallNode[]).filter(
+        (w) => Math.abs(w.start[1] - 4.0) < 1e-2 && Math.abs(w.end[1] - 4.0) < 1e-2,
+      )
+      expect(wallsAtZ4).toHaveLength(1)
+      const totalLen = wallsAtZ4.reduce(
+        (sum, w) => sum + Math.hypot(w.end[0] - w.start[0], w.end[1] - w.start[1]),
+        0,
+      )
+      expect(totalLen).toBeCloseTo(4.8, 3)
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+
+      // Neighbor still declaring open_sides keeps shared edge open when the other room updates without open_sides
+      getText(
+        await handleUpdateRoom(operations, {
+          name: 'Hành lang sau 2',
+          bss: {
+            width: 1.0,
+            depth: 3.0,
+            north_of: 'Sảnh thang',
+            align: 'east',
+            open_sides: ['south'],
+          },
+        }),
+      )
+      expect(operations.findNodes({ type: 'separator' })).toHaveLength(1)
+      getText(
+        await handleUpdateRoom(operations, {
+          name: 'Sảnh thang',
+          bss: { width: 'full', depth: 3.0, from: 'lot south edge', gap: 3.0 },
+        }),
+      )
+      expect(operations.findNodes({ type: 'separator' })).toHaveLength(1)
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+    })
+
+    it('rejects forbidden direction words and invalid open_sides values, and omits empty open_sides', async () => {
+      await handleCreateProject(operations, {
+        name: 'Validate Open Sides',
+        lot: { width: 5, depth: 20 },
+      })
+
+      expect(
+        parseError(
+          await handleCreateRoom(operations, {
+            name: 'Hall',
+            bss: { width: 2, depth: 2, from: 'lot south edge', open_sides: ['left'] },
+          }),
+        ).code,
+      ).toBe('invalid_direction')
+
+      expect(
+        parseError(
+          await handleCreateRoom(operations, {
+            name: 'Hall',
+            bss: { width: 2, depth: 2, from: 'lot south edge', open_sides: ['front'] },
+          }),
+        ).code,
+      ).toBe('invalid_direction')
+
+      expect(
+        parseError(
+          await handleCreateRoom(operations, {
+            name: 'Hall',
+            bss: {
+              width: 2,
+              depth: 2,
+              from: 'lot south edge',
+              open_sides: 'south' as unknown as string[],
+            },
+          }),
+        ).code,
+      ).toBe('invalid_placement')
+
+      const okText = getText(
+        await handleCreateRoom(operations, {
+          name: 'Hall',
+          bss: { width: 2, depth: 2, from: 'lot south edge', open_sides: [] },
+        }),
+      )
+      expect(okText).not.toContain('open_sides')
+      expect(getRoom(operations, 'Hall').metadata?.bss).not.toHaveProperty('open_sides')
     })
   })
 

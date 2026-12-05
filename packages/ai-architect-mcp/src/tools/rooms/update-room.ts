@@ -46,6 +46,7 @@ import {
   reconcileRoomBss,
   runScopedHistoryStep,
   suggestDuplicateRoomName,
+  syncLevelOpenSides,
   syncLevelWallThicknesses,
   unknownRoomError,
   validateRoomName,
@@ -516,19 +517,25 @@ export async function handleUpdateRoom(
             activeZoneId = recreated.zoneId
           }
         } else if (!oldOutdoor && !newOutdoor && !oldMezzanine && !newMezzanine) {
-          // Regular enclosed room resize: prefer Pascal setWallGeometry to preserve doors/windows/joins.
-          const resizedViaWalls = runScopedHistoryStep(operations, () => {
-            const ok = tryResizeEnclosedRoomViaWalls(
-              operations,
-              targetFloor.id,
-              oldRect,
-              targetRect!,
-            )
-            if (ok) {
-              syncLevelWallThicknesses(operations, targetFloor.id, lotBounds)
-            }
-            return ok
-          })
+          // Regular enclosed room resize: prefer Pascal setWallGeometry to preserve doors/windows/joins
+          // unless this room has separator boundaries that wall resizing wouldn't stretch/shrink.
+          const hasSeparators =
+            (targetRoom.boundarySeparatorIds?.length ?? 0) > 0 ||
+            (currentBss.open_sides?.length ?? 0) > 0
+          const resizedViaWalls = hasSeparators
+            ? false
+            : runScopedHistoryStep(operations, () => {
+                const ok = tryResizeEnclosedRoomViaWalls(
+                  operations,
+                  targetFloor.id,
+                  oldRect,
+                  targetRect!,
+                )
+                if (ok) {
+                  syncLevelWallThicknesses(operations, targetFloor.id, lotBounds)
+                }
+                return ok
+              })
 
           if (!resizedViaWalls) {
             // Roll back partial wall resize and fall back to deleteZone + createRoom.
@@ -652,6 +659,7 @@ export async function handleUpdateRoom(
             metadata: { ...(current.metadata ?? {}), bss: mergedBss },
           })
         }
+        syncLevelOpenSides(operations, targetFloor.id, lotBounds)
       })
     }
   } catch (error) {

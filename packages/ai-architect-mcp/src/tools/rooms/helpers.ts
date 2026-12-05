@@ -1,4 +1,10 @@
 import {
+  planWallDivisions,
+  planWallInsertion,
+  planWallMerge,
+  type WallTopologyChanges,
+} from '@pascal-app/core'
+import {
   type AgentHostRuntime,
   type AgentOperation,
   applyAgentOutcome,
@@ -6,7 +12,15 @@ import {
   type SceneChanges,
   writeCollections,
 } from '@pascal-app/core/agent-operations'
-import type { AnyNodeId, LevelNode, WallNode, ZoneNode } from '@pascal-app/core/schema'
+import {
+  type AnyNode,
+  type AnyNodeId,
+  generateId,
+  type LevelNode,
+  SeparatorNode,
+  WallNode,
+  type ZoneNode,
+} from '@pascal-app/core/schema'
 import type { SceneOperations } from '@pascal-app/mcp'
 import { type ToolErrorResult, toolError } from '../../helpers/errors'
 import { findClosestNames, normalizeName } from '../../helpers/names'
@@ -18,6 +32,7 @@ import {
   roundToGrid,
 } from '../../helpers/units'
 import {
+  type BssDirection,
   type BssObject,
   computeLotBounds,
   isPlainObject,
@@ -186,6 +201,578 @@ export function syncLevelWallThicknesses(
     }
   }
   if (updated) {
+    operations.deriveStructure([levelId])
+  }
+}
+
+type Axis = 'H' | 'V'
+type Interval = readonly [number, number]
+
+const AXIS_EPS = 1e-3
+const LINE_MATCH_EPS = 1e-2
+const MIN_WALL_OR_SEP_M = 0.05 - 1e-4
+
+function lineBucketKey(axis: Axis, coord: number): string {
+  return `${axis}:${Math.round(coord * 100)}`
+}
+
+function mergeIntervals(intervals: readonly Interval[]): [number, number][] {
+  const sorted = intervals
+    .filter(([a, b]) => b - a > AXIS_EPS)
+    .map(([a, b]): [number, number] => [a, b])
+    .sort((x, y) => x[0] - y[0])
+  const merged: [number, number][] = []
+  for (const [a, b] of sorted) {
+    const last = merged.at(-1)
+    if (last && a <= last[1] + AXIS_EPS) {
+      last[1] = Math.max(last[1], b)
+    } else {
+      merged.push([a, b])
+    }
+  }
+  return merged
+}
+
+function intersectIntervals(
+  aList: readonly Interval[],
+  bList: readonly Interval[],
+): [number, number][] {
+  const out: [number, number][] = []
+  for (const [a0, a1] of aList) {
+    for (const [b0, b1] of bList) {
+      const lo = Math.max(a0, b0)
+      const hi = Math.min(a1, b1)
+      if (hi - lo > AXIS_EPS) out.push([lo, hi])
+    }
+  }
+  return mergeIntervals(out)
+}
+
+function subtractIntervals(
+  baseList: readonly Interval[],
+  removeList: readonly Interval[],
+  minLen = AXIS_EPS,
+): [number, number][] {
+  let current = baseList.map(([a, b]): [number, number] => [a, b])
+  for (const [r0, r1] of removeList) {
+    const next: [number, number][] = []
+    for (const [a, b] of current) {
+      if (r1 <= a + AXIS_EPS || r0 >= b - AXIS_EPS) {
+        next.push([a, b])
+        continue
+      }
+      if (r0 - a > minLen) next.push([a, r0])
+      if (b - r1 > minLen) next.push([r1, b])
+    }
+    current = next
+  }
+  return current.filter(([a, b]) => b - a > minLen)
+}
+
+function classifyAxisSegment(
+  start: readonly [number, number],
+  end: readonly [number, number],
+): {
+  axis: Axis
+  coord: number
+  min: number
+  max: number
+  startAlong: number
+  endAlong: number
+} | null {
+  if (Math.abs(start[1] - end[1]) <= AXIS_EPS && Math.abs(start[0] - end[0]) > AXIS_EPS) {
+    return {
+      axis: 'H',
+      coord: Number(((start[1] + end[1]) / 2).toFixed(4)),
+      min: Math.min(start[0], end[0]),
+      max: Math.max(start[0], end[0]),
+      startAlong: start[0],
+      endAlong: end[0],
+    }
+  }
+  if (Math.abs(start[0] - end[0]) <= AXIS_EPS && Math.abs(start[1] - end[1]) > AXIS_EPS) {
+    return {
+      axis: 'V',
+      coord: Number(((start[0] + end[0]) / 2).toFixed(4)),
+      min: Math.min(start[1], end[1]),
+      max: Math.max(start[1], end[1]),
+      startAlong: start[1],
+      endAlong: end[1],
+    }
+  }
+  return null
+}
+
+function axisEndpoints(
+  axis: Axis,
+  coord: number,
+  min: number,
+  max: number,
+): [[number, number], [number, number]] {
+  const a = Number(min.toFixed(4))
+  const b = Number(max.toFixed(4))
+  const c = Number(coord.toFixed(4))
+  return axis === 'H'
+    ? [
+        [a, c],
+        [b, c],
+      ]
+    : [
+        [c, a],
+        [c, b],
+      ]
+}
+
+function topologyChangesToPatches(changes: WallTopologyChanges): Patch[] {
+  return [
+    ...changes.create.map(({ node, parentId }) => ({
+      op: 'create' as const,
+      node,
+      parentId: (parentId ?? node.parentId) as AnyNodeId | undefined,
+    })),
+    ...changes.update.map(({ id, data }) => ({
+      op: 'update' as const,
+      id: id as AnyNodeId,
+      data,
+    })),
+    ...changes.delete.map((id) => ({
+      op: 'delete' as const,
+      id: id as AnyNodeId,
+      cascade: true,
+    })),
+  ]
+}
+
+function applyTopologyToScratch(
+  nodes: Record<AnyNodeId, AnyNode>,
+  changes: WallTopologyChanges,
+): Record<AnyNodeId, AnyNode> {
+  const next: Record<AnyNodeId, AnyNode> = { ...nodes }
+  for (const id of changes.delete) delete next[id]
+  for (const { node, parentId } of changes.create) {
+    next[node.id] = { ...node, parentId: parentId ?? node.parentId } as AnyNode
+  }
+  for (const { id, data } of changes.update) {
+    if (next[id]) next[id] = { ...next[id], ...data } as AnyNode
+  }
+  return next
+}
+
+function addLineSegment(
+  map: Map<string, { axis: Axis; coord: number; intervals: [number, number][] }>,
+  axis: Axis,
+  coord: number,
+  min: number,
+  max: number,
+): void {
+  if (max - min <= AXIS_EPS) return
+  const key = lineBucketKey(axis, coord)
+  const entry = map.get(key)
+  if (entry) {
+    entry.intervals.push([min, max])
+  } else {
+    map.set(key, { axis, coord, intervals: [[min, max]] })
+  }
+}
+
+function getLineIntervals(
+  map: ReadonlyMap<string, { axis: Axis; coord: number; intervals: [number, number][] }>,
+  axis: Axis,
+  coord: number,
+): [number, number][] {
+  const entry = map.get(lineBucketKey(axis, coord))
+  if (!entry || Math.abs(entry.coord - coord) > LINE_MATCH_EPS) return []
+  return entry.intervals
+}
+
+function edgeForDirection(
+  rect: Rect2D,
+  dir: BssDirection,
+): { axis: Axis; coord: number; min: number; max: number } {
+  switch (dir) {
+    case 'north':
+      return { axis: 'H', coord: rect.minZ, min: rect.minX, max: rect.maxX }
+    case 'south':
+      return { axis: 'H', coord: rect.maxZ, min: rect.minX, max: rect.maxX }
+    case 'west':
+      return { axis: 'V', coord: rect.minX, min: rect.minZ, max: rect.maxZ }
+    case 'east':
+      return { axis: 'V', coord: rect.maxX, min: rect.minZ, max: rect.maxZ }
+  }
+}
+
+function tryMergeCollinearNeighbors(
+  operations: SceneOperations,
+  levelId: AnyNodeId,
+  seedWallIds: readonly AnyNodeId[],
+): boolean {
+  let mergedAny = false
+  for (const seedId of seedWallIds) {
+    let currentId: AnyNodeId | null = seedId
+    while (currentId) {
+      const current = operations.getNode(currentId)
+      if (current?.type !== 'wall' || current.parentId !== levelId) break
+      const currentSeg = classifyAxisSegment(current.start, current.end)
+      if (!currentSeg) break
+      const walls = operations.findNodes({ type: 'wall', parentId: levelId }) as WallNode[]
+      const candidate = walls.find((w) => {
+        if (w.id === current.id || Math.abs(w.curveOffset ?? 0) > AXIS_EPS) return false
+        const seg = classifyAxisSegment(w.start, w.end)
+        if (
+          !seg ||
+          seg.axis !== currentSeg.axis ||
+          Math.abs(seg.coord - currentSeg.coord) > LINE_MATCH_EPS
+        ) {
+          return false
+        }
+        return (
+          Math.abs(seg.max - currentSeg.min) <= AXIS_EPS ||
+          Math.abs(seg.min - currentSeg.max) <= AXIS_EPS
+        )
+      })
+      if (!candidate) break
+      try {
+        const plan = planWallMerge(operations.getNodes(), [candidate.id, current.id])
+        const patches = topologyChangesToPatches(plan.changes)
+        if (patches.length === 0) break
+        operations.applyPatch(patches)
+        mergedAny = true
+        currentId = plan.wallId
+      } catch {
+        break
+      }
+    }
+  }
+  return mergedAny
+}
+
+/**
+ * Reconcile `open_sides` on a floor:
+ * - Convert wall segments matching any room's `open_sides` (splitting longer walls) into `SeparatorNode`s.
+ * - Restore `WallNode`s where a `SeparatorNode` borders an indoor room and no adjacent room declares it open.
+ * - Re-derive room structure and wall thicknesses when changes occur.
+ */
+export function syncLevelOpenSides(
+  operations: SceneOperations,
+  levelId: AnyNodeId,
+  lotBounds: LotBounds,
+): void {
+  const levelRooms = (
+    operations.findNodes({ type: 'zone', parentId: levelId }) as ZoneNode[]
+  ).filter(
+    (z) => (z.spaceRole === 'room' || z.spaceRole === undefined) && z.floor?.support !== 'open',
+  )
+
+  const desiredOpenMap = new Map<
+    string,
+    { axis: Axis; coord: number; intervals: [number, number][] }
+  >()
+  const indoorEdgeMap = new Map<
+    string,
+    { axis: Axis; coord: number; intervals: [number, number][] }
+  >()
+
+  for (const room of levelRooms) {
+    if (room.polygon.length < 3) continue
+    const rect = polygonBounds(room.polygon)
+    const rawBss = room.metadata?.bss
+    if (isPlainObject(rawBss) && Array.isArray(rawBss.open_sides)) {
+      for (const rawDir of rawBss.open_sides) {
+        if (typeof rawDir !== 'string') continue
+        const dir = rawDir.trim().toLowerCase()
+        if (dir === 'north' || dir === 'south' || dir === 'east' || dir === 'west') {
+          const edge = edgeForDirection(rect, dir)
+          addLineSegment(desiredOpenMap, edge.axis, edge.coord, edge.min, edge.max)
+        }
+      }
+    }
+    if (room.hasCeiling !== false) {
+      for (const dir of ['north', 'south', 'west', 'east'] as const) {
+        const edge = edgeForDirection(rect, dir)
+        addLineSegment(indoorEdgeMap, edge.axis, edge.coord, edge.min, edge.max)
+      }
+    }
+  }
+
+  for (const entry of desiredOpenMap.values()) {
+    entry.intervals = mergeIntervals(entry.intervals)
+  }
+  for (const entry of indoorEdgeMap.values()) {
+    entry.intervals = mergeIntervals(entry.intervals)
+  }
+
+  let changed = false
+  const insertedWallIds: AnyNodeId[] = []
+
+  // 1. Restore walls for separators touching indoor room edges that are no longer declared open.
+  const initialSeparators = operations.findNodes({
+    type: 'separator',
+    parentId: levelId,
+  }) as SeparatorNode[]
+  for (const sep of initialSeparators) {
+    const seg = classifyAxisSegment(sep.start, sep.end)
+    if (!seg) continue
+    const indoorOnLine = getLineIntervals(indoorEdgeMap, seg.axis, seg.coord)
+    if (indoorOnLine.length === 0) continue
+    const desiredOnLine = getLineIntervals(desiredOpenMap, seg.axis, seg.coord)
+    const indoorTouched = intersectIntervals([[seg.min, seg.max]], indoorOnLine)
+    const toRestore = subtractIntervals(indoorTouched, desiredOnLine, MIN_WALL_OR_SEP_M)
+    if (toRestore.length === 0) continue
+
+    const keptSep = subtractIntervals([[seg.min, seg.max]], toRestore, MIN_WALL_OR_SEP_M)
+    const sepPatches: Patch[] = []
+    if (keptSep.length === 0) {
+      sepPatches.push({ op: 'delete', id: sep.id, cascade: true })
+    } else {
+      const [firstStart, firstEnd] = axisEndpoints(
+        seg.axis,
+        seg.coord,
+        keptSep[0]![0],
+        keptSep[0]![1],
+      )
+      sepPatches.push({
+        op: 'update',
+        id: sep.id,
+        data: { start: firstStart, end: firstEnd },
+      })
+      for (const [kMin, kMax] of keptSep.slice(1)) {
+        const [sStart, sEnd] = axisEndpoints(seg.axis, seg.coord, kMin, kMax)
+        sepPatches.push({
+          op: 'create',
+          parentId: levelId,
+          node: SeparatorNode.parse({
+            id: generateId('separator'),
+            parentId: levelId,
+            start: sStart,
+            end: sEnd,
+          }),
+        })
+      }
+    }
+
+    const currentWalls = operations.findNodes({ type: 'wall', parentId: levelId }) as WallNode[]
+    const wallSpansOnLine = currentWalls
+      .filter((w) => Math.abs(w.curveOffset ?? 0) <= AXIS_EPS)
+      .map((w) => classifyAxisSegment(w.start, w.end))
+      .filter(
+        (wSeg): wSeg is NonNullable<ReturnType<typeof classifyAxisSegment>> =>
+          wSeg !== null &&
+          wSeg.axis === seg.axis &&
+          Math.abs(wSeg.coord - seg.coord) <= LINE_MATCH_EPS,
+      )
+      .map((wSeg): Interval => [wSeg.min, wSeg.max])
+
+    const uncoveredRestore = subtractIntervals(toRestore, wallSpansOnLine, MIN_WALL_OR_SEP_M)
+    const onLotBoundary =
+      seg.axis === 'V'
+        ? isOnLine(seg.coord, seg.coord, lotBounds.innerMinX) ||
+          isOnLine(seg.coord, seg.coord, lotBounds.innerMaxX)
+        : isOnLine(seg.coord, seg.coord, lotBounds.innerMinZ) ||
+          isOnLine(seg.coord, seg.coord, lotBounds.innerMaxZ)
+    const thickness = onLotBoundary
+      ? DEFAULT_EXTERIOR_WALL_THICKNESS_M
+      : DEFAULT_INTERIOR_WALL_THICKNESS_M
+
+    // Plan wall insertions first and apply them in the SAME patch as separator removal/trimming
+    // so Pascal's reconciler never sees an unenclosed gap between rooms.
+    let scratch = { ...operations.getNodes() }
+    const wallPatches: Patch[] = []
+    for (const [rMin, rMax] of uncoveredRestore) {
+      const [start, end] = axisEndpoints(seg.axis, seg.coord, rMin, rMax)
+      const insertion = planWallInsertion(scratch, {
+        levelId,
+        start,
+        end,
+        joinRadius: 0.001,
+        wallDefaults: { thickness },
+        mintId: () => generateId('wall'),
+      })
+      if (insertion.ok) {
+        wallPatches.push(...topologyChangesToPatches(insertion.plan.changes))
+        scratch = applyTopologyToScratch(scratch, insertion.plan.changes)
+        for (const inserted of insertion.plan.insertedWalls) {
+          insertedWallIds.push(inserted.id)
+        }
+      }
+    }
+
+    const combinedPatches = [...wallPatches, ...sepPatches]
+    if (combinedPatches.length > 0) {
+      operations.applyPatch(combinedPatches)
+      changed = true
+    }
+  }
+
+  if (insertedWallIds.length > 0) {
+    syncLevelWallThicknesses(operations, levelId, lotBounds)
+    tryMergeCollinearNeighbors(operations, levelId, insertedWallIds)
+  }
+
+  // 2. Convert wall segments along desiredOpenMap into invisible SeparatorNodes (splitting longer walls).
+  const currentWalls = operations.findNodes({ type: 'wall', parentId: levelId }) as WallNode[]
+  for (const wall of currentWalls) {
+    if (Math.abs(wall.curveOffset ?? 0) > AXIS_EPS) continue
+    const seg = classifyAxisSegment(wall.start, wall.end)
+    if (!seg) continue
+    const desiredOnLine = getLineIntervals(desiredOpenMap, seg.axis, seg.coord)
+    if (desiredOnLine.length === 0) continue
+
+    const rawOpened = intersectIntervals([[seg.min, seg.max]], desiredOnLine)
+    if (rawOpened.length === 0) continue
+
+    const keptIntervals = subtractIntervals([[seg.min, seg.max]], rawOpened, MIN_WALL_OR_SEP_M)
+    const openedIntervals = subtractIntervals([[seg.min, seg.max]], keptIntervals)
+    if (openedIntervals.length === 0) continue
+
+    const existingSeps = (
+      operations.findNodes({ type: 'separator', parentId: levelId }) as SeparatorNode[]
+    )
+      .map((s) => classifyAxisSegment(s.start, s.end))
+      .filter(
+        (sSeg): sSeg is NonNullable<ReturnType<typeof classifyAxisSegment>> =>
+          sSeg !== null &&
+          sSeg.axis === seg.axis &&
+          Math.abs(sSeg.coord - seg.coord) <= LINE_MATCH_EPS,
+      )
+      .map((sSeg): Interval => [sSeg.min, sSeg.max])
+
+    const sepsToCreate = subtractIntervals(openedIntervals, existingSeps, MIN_WALL_OR_SEP_M).map(
+      ([oMin, oMax]): Patch => {
+        const [start, end] = axisEndpoints(seg.axis, seg.coord, oMin, oMax)
+        return {
+          op: 'create',
+          parentId: levelId,
+          node: SeparatorNode.parse({
+            id: generateId('separator'),
+            parentId: levelId,
+            start,
+            end,
+          }),
+        }
+      },
+    )
+
+    if (keptIntervals.length === 0) {
+      operations.applyPatch([...sepsToCreate, { op: 'delete', id: wall.id, cascade: true }])
+      changed = true
+      continue
+    }
+
+    const wallLength = Math.hypot(wall.end[0] - wall.start[0], wall.end[1] - wall.start[1])
+    const isForward = seg.startAlong <= seg.endAlong
+    const cutDistances = [
+      ...new Set(
+        keptIntervals
+          .flatMap(([kMin, kMax]) => [
+            isForward ? kMin - seg.min : seg.max - kMax,
+            isForward ? kMax - seg.min : seg.max - kMin,
+          ])
+          .map((d) => Number(d.toFixed(4))),
+      ),
+    ]
+      .filter((d) => d >= 0.05 - 1e-4 && d <= wallLength - (0.05 - 1e-4))
+      .sort((a, b) => a - b)
+
+    if (cutDistances.length > 0) {
+      try {
+        const division = planWallDivisions(operations.getNodes(), wall.id, cutDistances)
+        const divPatches = topologyChangesToPatches(division.changes)
+        if (divPatches.length > 0) {
+          operations.applyPatch(divPatches)
+        }
+        const candidateIds: AnyNodeId[] = [
+          wall.id,
+          ...division.changes.create.map(({ node }) => node.id),
+        ]
+        const deletePatches: Patch[] = []
+        for (const id of candidateIds) {
+          const piece = operations.getNode(id)
+          if (piece?.type !== 'wall') continue
+          const pieceSeg = classifyAxisSegment(piece.start, piece.end)
+          if (!pieceSeg) continue
+          const mid = (pieceSeg.min + pieceSeg.max) / 2
+          const isOpened = openedIntervals.some(
+            ([oMin, oMax]) => mid >= oMin - 1e-4 && mid <= oMax + 1e-4,
+          )
+          if (isOpened) {
+            deletePatches.push({ op: 'delete', id: piece.id, cascade: true })
+          }
+        }
+        operations.applyPatch([...sepsToCreate, ...deletePatches])
+        changed = true
+        continue
+      } catch {
+        // Fallback if a hosted opening prevents clean division: replace the wall with kept slices + separators.
+      }
+    }
+
+    const fallbackCreates: Patch[] = keptIntervals.map(([kMin, kMax]) => {
+      const [start, end] = axisEndpoints(seg.axis, seg.coord, kMin, kMax)
+      return {
+        op: 'create',
+        parentId: levelId,
+        node: WallNode.parse({
+          id: generateId('wall'),
+          parentId: levelId,
+          start,
+          end,
+          thickness: wall.thickness,
+          height: wall.height,
+          justification: wall.justification,
+        }),
+      }
+    })
+    operations.applyPatch([
+      ...fallbackCreates,
+      ...sepsToCreate,
+      { op: 'delete', id: wall.id, cascade: true },
+    ])
+    changed = true
+  }
+
+  // 3. Ensure every desired open segment is covered by either a separator or (none, should be separator).
+  const finalWalls = operations.findNodes({ type: 'wall', parentId: levelId }) as WallNode[]
+  const finalSeps = operations.findNodes({
+    type: 'separator',
+    parentId: levelId,
+  }) as SeparatorNode[]
+  const extraSepPatches: Patch[] = []
+  for (const desired of desiredOpenMap.values()) {
+    const covered: Interval[] = []
+    for (const boundary of [...finalWalls, ...finalSeps]) {
+      if (boundary.type === 'wall' && Math.abs(boundary.curveOffset ?? 0) > AXIS_EPS) continue
+      const bSeg = classifyAxisSegment(boundary.start, boundary.end)
+      if (
+        !bSeg ||
+        bSeg.axis !== desired.axis ||
+        Math.abs(bSeg.coord - desired.coord) > LINE_MATCH_EPS
+      ) {
+        continue
+      }
+      covered.push([bSeg.min, bSeg.max])
+    }
+    const missing = subtractIntervals(desired.intervals, covered, MIN_WALL_OR_SEP_M)
+    for (const [mMin, mMax] of missing) {
+      const [start, end] = axisEndpoints(desired.axis, desired.coord, mMin, mMax)
+      extraSepPatches.push({
+        op: 'create',
+        parentId: levelId,
+        node: SeparatorNode.parse({
+          id: generateId('separator'),
+          parentId: levelId,
+          start,
+          end,
+        }),
+      })
+    }
+  }
+  if (extraSepPatches.length > 0) {
+    operations.applyPatch(extraSepPatches)
+    changed = true
+  }
+
+  if (changed) {
+    syncLevelWallThicknesses(operations, levelId, lotBounds)
     operations.deriveStructure([levelId])
   }
 }

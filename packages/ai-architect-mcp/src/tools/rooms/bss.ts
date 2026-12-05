@@ -12,6 +12,9 @@ import {
 } from '../../helpers/units'
 import { getFloorLabel } from '../floors/helpers'
 
+export const BssDirectionSchema = z.enum(['north', 'south', 'east', 'west'])
+export type BssDirection = z.infer<typeof BssDirectionSchema>
+
 export const BssFromEdgeSchema = z.enum([
   'lot north edge',
   'lot south edge',
@@ -48,6 +51,7 @@ export const BssSchema = z
     gap: z.number().finite().min(0).optional(),
     align: BssAlignSchema.optional(),
     outdoor: z.boolean().optional(),
+    open_sides: z.array(BssDirectionSchema).optional(),
     mezzanine: z.boolean().optional(),
     host_room: z.string().min(1).optional(),
   })
@@ -94,6 +98,12 @@ export const BssInputSchema = z
       .boolean()
       .optional()
       .describe('Outdoor space without ceiling (yard/terrace). Defaults to false.'),
+    open_sides: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Wall sides to leave open without a physical wall ("north", "south", "east", "west"), replaced by invisible room separators.',
+      ),
     mezzanine: z
       .boolean()
       .optional()
@@ -124,6 +134,7 @@ const VALID_BSS_KEYS = new Set<string>([
   'gap',
   'align',
   'outdoor',
+  'open_sides',
   'mezzanine',
   'host_room',
 ])
@@ -423,6 +434,57 @@ export function validateAndNormalizeBss(
     return {
       ok: false,
       error: toolError('invalid_placement', '"outdoor" must be a boolean.', 'Pass true or false.'),
+    }
+  }
+  if (normalized.open_sides !== undefined) {
+    if (!Array.isArray(normalized.open_sides)) {
+      return {
+        ok: false,
+        error: toolError(
+          'invalid_placement',
+          '"open_sides" must be an array of cardinal directions.',
+          'Pass open_sides as an array containing "north", "south", "east", and/or "west" (e.g. ["south"]).',
+        ),
+      }
+    }
+    const deduped: BssDirection[] = []
+    const seen = new Set<string>()
+    for (const rawEntry of normalized.open_sides) {
+      if (typeof rawEntry !== 'string') {
+        return {
+          ok: false,
+          error: toolError(
+            'invalid_direction',
+            `Invalid open_sides direction "${String(rawEntry)}".`,
+            'Use only cardinal directions: "north", "south", "east", "west".',
+          ),
+        }
+      }
+      const trimmed = rawEntry.trim()
+      if (FORBIDDEN_DIRECTION_RE.test(trimmed)) {
+        return { ok: false, error: invalidDirectionError(trimmed) }
+      }
+      const lower = trimmed.toLowerCase()
+      const parsedDir = BssDirectionSchema.safeParse(lower)
+      if (!parsedDir.success) {
+        return {
+          ok: false,
+          error: toolError(
+            'invalid_direction',
+            `Invalid open_sides direction "${rawEntry}".`,
+            'Use only cardinal directions: "north", "south", "east", "west".',
+          ),
+        }
+      }
+      if (!seen.has(parsedDir.data)) {
+        seen.add(parsedDir.data)
+        deduped.push(parsedDir.data)
+      }
+    }
+    if (deduped.length === 0) {
+      delete normalized.open_sides
+    } else {
+      normalized.open_sides = deduped
     }
   }
   if (normalized.mezzanine !== undefined && typeof normalized.mezzanine !== 'boolean') {
@@ -899,6 +961,22 @@ export function synthesizeFallbackBss(
   }
   if (zone.hasCeiling === false && zone.floor?.support !== 'open') {
     bss.outdoor = true
+  }
+  const rawBss = zone.metadata?.bss
+  if (isPlainObject(rawBss) && Array.isArray(rawBss.open_sides)) {
+    const deduped: BssDirection[] = []
+    const seen = new Set<string>()
+    for (const entry of rawBss.open_sides) {
+      if (typeof entry !== 'string') continue
+      const parsed = BssDirectionSchema.safeParse(entry.trim().toLowerCase())
+      if (parsed.success && !seen.has(parsed.data)) {
+        seen.add(parsed.data)
+        deduped.push(parsed.data)
+      }
+    }
+    if (deduped.length > 0) {
+      bss.open_sides = deduped
+    }
   }
   if (zone.floor?.support === 'open') {
     bss.mezzanine = true
