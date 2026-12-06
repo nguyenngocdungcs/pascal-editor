@@ -10,6 +10,7 @@ import { wallResolvedHeight } from '@pascal-app/core/agent-operations'
 import type {
   DoorNode,
   FloorOpeningNode,
+  ItemNode,
   LevelNode,
   StairNode,
   WallNode,
@@ -30,6 +31,13 @@ import {
   resolveFloorTarget,
 } from '../floors/helpers'
 import {
+  isFloorUnderlayItem,
+  isWallAttachedAsset,
+  itemFootprintPolygon,
+  resolveItemPlanAabbInLevel,
+} from '../items/bss'
+import { resolveItemFloorId } from '../items/helpers'
+import {
   computeLotBounds,
   isPlainObject,
   type LotBounds,
@@ -48,6 +56,9 @@ export type GeometryWarningCode =
   | 'cross_floor_outside_lot'
   | 'cross_floor_overlap'
   | 'stair_wall_collision'
+  | 'item_outside_lot'
+  | 'item_overlap'
+  | 'item_wall_collision'
 
 export type GeometryWarning = {
   code: GeometryWarningCode
@@ -212,6 +223,7 @@ export function checkDesignGeometry(
   const allOpenings: Array<DoorNode | WindowNode> = [...allDoors, ...allWindows]
   const allStairs = operations.findNodes({ type: 'stair' }) as StairNode[]
   const allFloorOpenings = operations.findNodes({ type: 'floor-opening' }) as FloorOpeningNode[]
+  const allItems = operations.findNodes({ type: 'item' }) as ItemNode[]
   const stairById = new Map<string, StairNode>(allStairs.map((s) => [s.id, s]))
   const lotBounds = readSiteBounds(operations)
   const warnings: GeometryWarning[] = []
@@ -615,6 +627,70 @@ export function checkDesignGeometry(
           code: 'stair_wall_collision',
           floorLabel: floorTitle,
           message: `${floorTitle}: Stair opening for "${ownerName}" collides with a wall on ${floorTag}.`,
+        })
+      }
+    }
+
+    // 9, 10, 11 (Group 8 v4): item_outside_lot, item_overlap, item_wall_collision
+    const floorItems = allItems
+      .filter((item) => resolveItemFloorId(item, nodes) === floor.id)
+      .sort((a, b) => (a.name ?? a.asset.name).localeCompare(b.name ?? b.asset.name))
+
+    // 9. item_outside_lot
+    if (lotBounds) {
+      for (const item of floorItems) {
+        if (isWallAttachedAsset(item.asset)) continue
+        const aabb = resolveItemPlanAabbInLevel(item, nodes)
+        if (!aabb) continue
+        const outside = maxOvershootSide(aabb, lotBounds)
+        if (outside) {
+          const itemName = item.name ?? item.asset.name
+          warnings.push({
+            code: 'item_outside_lot',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Item "${itemName}" extends ${formatNumber(outside.overshoot)} m past the ${outside.side} lot edge.`,
+          })
+        }
+      }
+    }
+
+    // 10. item_overlap (floor-standing non-underlay items, ignoring parent-child surface items)
+    const floorStandingItems = floorItems.filter(
+      (item) => item.parentId === floor.id && !item.asset.attachTo && !isFloorUnderlayItem(item),
+    )
+    for (let i = 0; i < floorStandingItems.length; i++) {
+      for (let j = i + 1; j < floorStandingItems.length; j++) {
+        const a = floorStandingItems[i]!
+        const b = floorStandingItems[j]!
+        if (a.parentId === b.id || b.parentId === a.id) continue
+        const overlap = polygonsOverlapArea([itemFootprintPolygon(a)], [itemFootprintPolygon(b)])
+        if (overlap > OVERLAP_MIN_AREA_M2) {
+          const aName = a.name ?? a.asset.name
+          const bName = b.name ?? b.asset.name
+          warnings.push({
+            code: 'item_overlap',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Item "${bName}" overlaps "${aName}".`,
+          })
+        }
+      }
+    }
+
+    // 11. item_wall_collision (floor items only, excluding wall-attached)
+    const floorCollisionItems = floorItems.filter(
+      (item) => item.parentId === floor.id && !item.asset.attachTo,
+    )
+    for (const item of floorCollisionItems) {
+      const poly = itemFootprintPolygon(item)
+      const collides = floorWalls.some((wall) =>
+        wallCollidesWithPolygonInterior(wall, [poly], 0.02),
+      )
+      if (collides) {
+        const itemName = item.name ?? item.asset.name
+        warnings.push({
+          code: 'item_wall_collision',
+          floorLabel: floorTitle,
+          message: `${floorTitle}: Item "${itemName}" collides with a wall on ${floorTag}.`,
         })
       }
     }

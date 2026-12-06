@@ -22,6 +22,7 @@ import {
   saveDraftOrRollback,
   unknownFloorError,
 } from '../floors/helpers'
+import { syncRenamedEntityInItemBss } from '../items/helpers'
 import { checkDesignGeometry, countNewWarnings } from '../read-check/geometry-check'
 import { isPlainObject } from '../rooms/bss'
 import { readLotBoundsForRooms, runScopedHistoryStep } from '../rooms/helpers'
@@ -365,6 +366,7 @@ export async function handleUpdateLightWell(
 
       if (hasNewName && nextName !== existingName) {
         syncRenamedEntityInCrossFloorBss(operations, existingName, nextName)
+        syncRenamedEntityInItemBss(operations, existingName, nextName)
       }
     })
   } catch (error) {

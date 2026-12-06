@@ -6,6 +6,7 @@ import { Client, InMemoryTransport } from '@modelcontextprotocol/client'
 import {
   type AnyNodeId,
   type DoorNode,
+  type ItemNode,
   type LevelNode,
   WallNode,
   WindowNode,
@@ -27,6 +28,7 @@ import { createIsolatedSceneRuntime } from '../../helpers/scene'
 import { createAiArchitectMcpServer } from '../../server'
 import { handleCreateLightWell, handleCreateStair } from '../cross-floor'
 import { handleAddFloor } from '../floors'
+import { handleCreateItem } from '../items'
 import { handleCreateOpening } from '../openings'
 import { handleCreateProject } from '../project-lot'
 import { handleCreateRoom } from '../rooms'
@@ -757,6 +759,183 @@ describe('Read & Check MCP tools (Group 8 v1)', () => {
       expect(report).toContain(
         '[stair_wall_collision] Floor 1: Stair opening for "Stair 1" collides with a wall on floor 1.',
       )
+    })
+  })
+
+  describe('view_plan & check_design (Group 8 v4)', () => {
+    it('renders floor items as a..z (and * past 26) without overwriting #, D, W, S, O, L and adds Items legend', async () => {
+      await handleCreateProject(operations, { name: 'Plan v4 House', lot: { width: 5, depth: 20 } })
+      await handleCreateRoom(operations, {
+        name: 'Living Room',
+        floor: 0,
+        bss: { width: 'full', depth: 5.0, from: 'lot south edge', gap: 3.0 },
+      })
+
+      getText(
+        await handleCreateOpening(operations, {
+          kind: 'door',
+          bss: { on: 'Living Room / south', width: 0.9, height: 2.2 },
+        }),
+      )
+      getText(
+        await handleCreateItem(operations, {
+          asset: 'rectangular-carpet',
+          floor: 0,
+          bss: { in: 'Living Room', align: 'center' },
+        }),
+      )
+      getText(
+        await handleCreateItem(operations, {
+          asset: 'sofa',
+          floor: 0,
+          bss: { against: 'Living Room / west wall' },
+        }),
+      )
+      getText(
+        await handleCreateItem(operations, {
+          asset: 'tv-stand',
+          floor: 0,
+          bss: { against: 'Living Room / east wall' },
+        }),
+      )
+      getText(
+        await handleCreateItem(operations, {
+          asset: 'television',
+          floor: 0,
+          bss: { on: 'TV Stand 1', facing: 'west' },
+        }),
+      )
+      getText(
+        await handleCreateItem(operations, {
+          asset: 'air-conditioning',
+          floor: 0,
+          bss: { against: 'Living Room / north wall' },
+        }),
+      )
+      getText(
+        await handleCreateItem(operations, {
+          asset: 'ceiling-lamp',
+          floor: 0,
+          bss: { in: 'Living Room' },
+        }),
+      )
+
+      const plan = getText(await handleViewPlan(operations, { floor: 0 }))
+      assertNoInternalTerminology(plan)
+      expect(plan).toContain('Items:')
+      expect(plan).toContain('- a: Sofa 1 (sofa, 2.06 x 1.01 m, facing east)')
+      expect(plan).toContain('- b: TV Stand 1 (tv-stand, 1.86 x 0.32 m, facing west)')
+      expect(plan).toContain(
+        '- rug: Rectangular Carpet 1 (rectangular-carpet, 2.78 x 1.81 m, facing south)',
+      )
+      expect(plan).toContain(
+        '- wall: Air Conditioning 1 (air-conditioning, Living Room / north wall, elevation 2.2 m)',
+      )
+      expect(plan).toContain('- ceiling: Ceiling Lamp 1 (ceiling-lamp, 0.55 x 0.55 m)')
+      expect(plan).toContain('- on TV Stand 1: Television 1 (television, 1.62 x 0.38 m)')
+
+      // Verify grid shows a, b and preserves # and D
+      const gridRows = plan.split('\n').filter((l) => l.startsWith('|') && l.endsWith('|'))
+      expect(gridRows.some((r) => r.includes('a'))).toBe(true)
+      expect(gridRows.some((r) => r.includes('b'))).toBe(true)
+      expect(gridRows[68]).toContain('D')
+
+      // Verify clean design has 0 warnings (rug under sofa/tv-stand & television on tv-stand ignored!)
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+
+      // Add 25 more small items so total floor non-underlay items = 27 -> 27th gets '*'
+      for (let i = 0; i < 25; i++) {
+        const col = i % 5
+        const row = Math.floor(i / 5)
+        getText(
+          await handleCreateItem(operations, {
+            asset: 'books',
+            floor: 0,
+            name: `ZBook ${String(i + 1).padStart(2, '0')}`,
+            bss: { at: { x: -1.0 + col * 0.4, z: 3.0 + row * 0.4 } },
+          }),
+        )
+      }
+      const planOverflow = getText(await handleViewPlan(operations, { floor: 0 }))
+      expect(planOverflow).toContain('- *: ZBook 25')
+    })
+
+    it('detects item_outside_lot, item_overlap, and item_wall_collision without false positives', async () => {
+      await handleCreateProject(operations, {
+        name: 'Check v4 House',
+        lot: { width: 5, depth: 20 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Living Room',
+        floor: 0,
+        bss: { width: 'full', depth: 5.0, from: 'lot south edge', gap: 3.0 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Kitchen',
+        floor: 0,
+        bss: { width: 'full', depth: 4.0, north_of: 'Living Room' },
+      })
+
+      // 1. item_outside_lot: Tesla extending past south lot edge (z = 10.0)
+      getText(
+        await handleCreateItem(operations, {
+          asset: 'tesla',
+          floor: 0,
+          bss: { at: { x: 0, z: 8.0 } },
+        }),
+      )
+      const tesla = (operations.findNodes({ type: 'item' }) as ItemNode[]).find(
+        (i) => i.name === 'Tesla Model Y 1',
+      )!
+      // Shift south so maxZ = 8.0 + 4.76/2 + 0.02 = 10.4 -> 0.4 m overshoot
+      operations.updateNode(tesla.id, { position: [0, 0, 8.02] })
+
+      // 2. item_overlap: Coffee Table 1 overlapping Sofa 1 inside Living Room
+      getText(
+        await handleCreateItem(operations, {
+          asset: 'sofa',
+          floor: 0,
+          bss: { in: 'Living Room', align: 'center' },
+        }),
+      )
+      getText(
+        await handleCreateItem(operations, {
+          asset: 'coffee-table',
+          floor: 0,
+          bss: { in: 'Living Room', align: 'center' },
+        }),
+      )
+
+      // 3. item_wall_collision: Double Bed 1 placed across the shared wall at z = 2.0
+      getText(
+        await handleCreateItem(operations, {
+          asset: 'double-bed',
+          floor: 0,
+          bss: { at: { x: 0, z: 2.0 }, facing: 'south' },
+        }),
+      )
+
+      // Wall-attached Air Conditioning 1 must NOT trigger item_wall_collision
+      getText(
+        await handleCreateItem(operations, {
+          asset: 'air-conditioning',
+          floor: 0,
+          bss: { against: 'Kitchen / north wall' },
+        }),
+      )
+
+      const report = getText(await handleCheckDesign(operations, { floor: 0 }))
+      assertNoInternalTerminology(report)
+      expect(report).toContain(
+        '[item_outside_lot] Floor 0: Item "Tesla Model Y 1" extends 0.4 m past the south lot edge.',
+      )
+      expect(report).toContain('[item_overlap] Floor 0: Item "Sofa 1" overlaps "Coffee Table 1".')
+      expect(report).toContain(
+        '[item_wall_collision] Floor 0: Item "Double Bed 1" collides with a wall on floor 0.',
+      )
+      expect(report).not.toContain('Air Conditioning 1')
     })
   })
 

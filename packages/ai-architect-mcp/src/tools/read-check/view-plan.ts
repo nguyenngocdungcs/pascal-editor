@@ -1,13 +1,16 @@
 import type { McpServer } from '@modelcontextprotocol/server'
 import { containsPoint, stairFootprintAABB } from '@pascal-app/core'
-import type {
-  DoorNode,
-  FloorOpeningNode,
-  LevelNode,
-  StairNode,
-  WallNode,
-  WindowNode,
-  ZoneNode,
+import {
+  type AnyNodeId,
+  type DoorNode,
+  type FloorOpeningNode,
+  getScaledDimensions,
+  type ItemNode,
+  type LevelNode,
+  type StairNode,
+  type WallNode,
+  type WindowNode,
+  type ZoneNode,
 } from '@pascal-app/core/schema'
 import { stairSegmentFootprints } from '@pascal-app/core/stair-footprint'
 import type { SceneOperations } from '@pascal-app/mcp'
@@ -26,6 +29,16 @@ import {
   resolveFloorTarget,
   unknownFloorError,
 } from '../floors/helpers'
+import {
+  formatItemPlanDimensions,
+  isCeilingAttachedAsset,
+  isFloorUnderlayItem,
+  isWallAttachedAsset,
+  itemFootprintPolygon,
+  reconcileItemBss,
+  yawToFacing,
+} from '../items/bss'
+import { resolveItemFloorId } from '../items/helpers'
 import { type LotBounds, polygonBounds, rectToPolygon } from '../rooms/bss'
 import { computeRoomMetrics, readLotBoundsForRooms, sortRoomsSpatial } from '../rooms/helpers'
 
@@ -49,6 +62,7 @@ function rasterizePolygonOnGrid(
   lotBounds: LotBounds,
   cols: number,
   rows: number,
+  protectedGlyphs?: ReadonlySet<string>,
 ): void {
   if (polygon.length < 3) return
   const b = polygonBounds(polygon)
@@ -64,7 +78,9 @@ function rasterizePolygonOnGrid(
     for (let c = minCol; c <= maxCol; c++) {
       const cx = lotBounds.minX + (c + 0.5) * VIEW_PLAN_CELL_SIZE_M
       if (containsPoint(poly, [cx, cz])) {
-        grid[r]![c] = glyph
+        if (!protectedGlyphs?.has(grid[r]![c]!)) {
+          grid[r]![c] = glyph
+        }
         marked = true
       }
     }
@@ -80,7 +96,9 @@ function rasterizePolygonOnGrid(
     ) {
       const c = clamp(Math.floor((cx - lotBounds.minX) / VIEW_PLAN_CELL_SIZE_M), 0, cols - 1)
       const r = clamp(Math.floor((cz - lotBounds.minZ) / VIEW_PLAN_CELL_SIZE_M), 0, rows - 1)
-      grid[r]![c] = glyph
+      if (!protectedGlyphs?.has(grid[r]![c]!)) {
+        grid[r]![c] = glyph
+      }
     }
   }
 }
@@ -131,13 +149,18 @@ export async function handleViewPlan(
   const floorStairs = allStairs
     .filter((s) => (s.fromLevelId ?? s.parentId) === targetFloor.id)
     .sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''))
+  const allItems = operations.findNodes({ type: 'item' }) as ItemNode[]
+  const floorItems = allItems
+    .filter((item) => resolveItemFloorId(item, nodes) === targetFloor.id)
+    .sort((a, b) => (a.name ?? a.asset.name).localeCompare(b.name ?? b.asset.name))
 
   if (
     floorRooms.length === 0 &&
     floorWalls.length === 0 &&
     floorLightWells.length === 0 &&
     floorStairOpenings.length === 0 &&
-    floorStairs.length === 0
+    floorStairs.length === 0 &&
+    floorItems.length === 0
   ) {
     return toolSuccess(`${header}\nNo rooms on ${floorLabel} yet. Call create_room to add one.`)
   }
@@ -360,6 +383,70 @@ export async function handleViewPlan(
     )
   }
 
+  // 2d. Overlay floor-standing non-underlay items ('a'..'z', then '*') without overwriting '#', 'D', 'W', 'S', 'O', 'L'
+  const protectedGlyphs = new Set(['#', 'D', 'W', 'S', 'O', 'L'])
+  const floorStandingNonUnderlay = floorItems.filter(
+    (item) =>
+      item.parentId === targetFloor.id && !item.asset.attachTo && !isFloorUnderlayItem(item),
+  )
+  const floorUnderlays = floorItems.filter(
+    (item) => item.parentId === targetFloor.id && !item.asset.attachTo && isFloorUnderlayItem(item),
+  )
+  const wallItems = floorItems.filter((item) => isWallAttachedAsset(item.asset))
+  const ceilingItems = floorItems.filter((item) => isCeilingAttachedAsset(item.asset))
+  const surfaceItems = floorItems.filter(
+    (item) =>
+      item.parentId !== targetFloor.id &&
+      item.parentId !== null &&
+      nodes[item.parentId as AnyNodeId]?.type === 'item',
+  )
+
+  const itemLegendLines: string[] = []
+  floorStandingNonUnderlay.forEach((item, idx) => {
+    const glyph = idx < 26 ? String.fromCharCode(97 + idx) : '*'
+    const poly = itemFootprintPolygon(item)
+    rasterizePolygonOnGrid(grid, poly, glyph, lotBounds, cols, rows, protectedGlyphs)
+    const dims = getScaledDimensions(item)
+    const facing = yawToFacing(item.rotation[1] ?? 0)
+    const itemName = item.name ?? item.asset.name
+    itemLegendLines.push(
+      `- ${glyph}: ${itemName} (${item.asset.id}, ${formatItemPlanDimensions(dims)}, facing ${facing})`,
+    )
+  })
+  for (const item of floorUnderlays) {
+    const dims = getScaledDimensions(item)
+    const facing = yawToFacing(item.rotation[1] ?? 0)
+    const itemName = item.name ?? item.asset.name
+    itemLegendLines.push(
+      `- rug: ${itemName} (${item.asset.id}, ${formatItemPlanDimensions(dims)}, facing ${facing})`,
+    )
+  }
+  for (const item of wallItems) {
+    const bss = reconcileItemBss({ item, nodes, orderedFloors, lotBounds })
+    const elev = bss.elevation ?? Math.max(0, roundToGrid(item.position[1]))
+    const itemName = item.name ?? item.asset.name
+    const locationStr = bss.against ?? 'wall'
+    itemLegendLines.push(
+      `- wall: ${itemName} (${item.asset.id}, ${locationStr}, elevation ${formatNumber(elev)} m)`,
+    )
+  }
+  for (const item of ceilingItems) {
+    const dims = getScaledDimensions(item)
+    const itemName = item.name ?? item.asset.name
+    itemLegendLines.push(
+      `- ceiling: ${itemName} (${item.asset.id}, ${formatItemPlanDimensions(dims)})`,
+    )
+  }
+  for (const item of surfaceItems) {
+    const host = item.parentId ? nodes[item.parentId as AnyNodeId] : undefined
+    const hostName = host?.name ?? 'surface'
+    const dims = getScaledDimensions(item)
+    const itemName = item.name ?? item.asset.name
+    itemLegendLines.push(
+      `- on ${hostName}: ${itemName} (${item.asset.id}, ${formatItemPlanDimensions(dims)})`,
+    )
+  }
+
   // 3. Place room codes R1, R2, ... centered inside each room
   const legendLines: string[] = []
   floorRooms.forEach((room, index) => {
@@ -385,8 +472,8 @@ export async function handleViewPlan(
       Math.max(0, cols - code.length),
     )
 
-    // Prefer an interior row without wall '#' or opening/cross-floor overlap if possible
-    const canPlaceAt = (r: number, startC: number): boolean => {
+    // Prefer an interior row without wall '#' or opening/cross-floor overlap, and avoid item glyphs if possible
+    const canPlaceAt = (r: number, startC: number, avoidItems = false): boolean => {
       if (r < 0 || r >= rows || startC < 0 || startC + code.length > cols) return false
       for (let k = 0; k < code.length; k++) {
         const cell = grid[r]![startC + k]
@@ -400,20 +487,36 @@ export async function handleViewPlan(
         ) {
           return false
         }
+        if (avoidItems && cell !== ' ' && cell !== '.') {
+          return false
+        }
       }
       return true
     }
 
     let chosenRow = targetRow
     let chosenCol = idealStartCol
-    if (!canPlaceAt(chosenRow, chosenCol)) {
+    if (!canPlaceAt(chosenRow, chosenCol, true)) {
       const offsets = [-1, 1, -2, 2]
-      outer: for (const dr of [0, ...offsets]) {
+      let placedCleanly = false
+      outerClean: for (const dr of [0, ...offsets]) {
         for (const dc of [0, ...offsets]) {
-          if (canPlaceAt(targetRow + dr, idealStartCol + dc)) {
+          if (canPlaceAt(targetRow + dr, idealStartCol + dc, true)) {
             chosenRow = targetRow + dr
             chosenCol = idealStartCol + dc
-            break outer
+            placedCleanly = true
+            break outerClean
+          }
+        }
+      }
+      if (!placedCleanly && !canPlaceAt(chosenRow, chosenCol, false)) {
+        outer: for (const dr of [0, ...offsets]) {
+          for (const dc of [0, ...offsets]) {
+            if (canPlaceAt(targetRow + dr, idealStartCol + dc, false)) {
+              chosenRow = targetRow + dr
+              chosenCol = idealStartCol + dc
+              break outer
+            }
           }
         }
       }
@@ -456,6 +559,10 @@ export async function handleViewPlan(
     planLines.push('', 'Light wells:', ...lightWellLegendLines)
   }
 
+  if (itemLegendLines.length > 0) {
+    planLines.push('', 'Items:', ...itemLegendLines)
+  }
+
   return toolSuccess(planLines.join('\n'))
 }
 
@@ -465,7 +572,7 @@ export function registerViewPlanTool(server: McpServer, operations: SceneOperati
     {
       title: 'View floor plan',
       description:
-        'Render an ASCII 2D floor plan of a floor (1 char = 0.25 m, north at top, south/street at bottom) with lot border, walls (#), doors (D), windows (W), stairs (S), stair openings (O), light wells (L), empty space (.), room codes, and legend.',
+        'Render an ASCII 2D floor plan of a floor (1 char = 0.25 m, north at top, south/street at bottom) with lot border, walls (#), doors (D), windows (W), stairs (S), stair openings (O), light wells (L), floor items (a..z), empty space (.), room codes, and legend.',
       inputSchema: z.object({
         floor: z
           .union([z.number().int(), z.literal('roof')])
