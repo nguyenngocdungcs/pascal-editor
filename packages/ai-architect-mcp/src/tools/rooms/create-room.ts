@@ -37,6 +37,7 @@ import {
   suggestDuplicateRoomName,
   syncLevelOpenSides,
   syncLevelWallThicknesses,
+  syncRoomSlabThickness,
   validateRoomName,
 } from './helpers'
 
@@ -123,6 +124,7 @@ export async function handleCreateRoom(
           name: roomName,
           metadata: { ...(createdZone?.metadata ?? {}), bss },
         })
+        syncRoomSlabThickness(operations, zoneId, targetFloor.id)
         return { ok: true as const, zoneId }
       })
 
@@ -163,6 +165,9 @@ export async function handleCreateRoom(
           syncLevelWallThicknesses(operations, targetFloor.id, lotBounds)
         }
         syncLevelOpenSides(operations, targetFloor.id, lotBounds)
+        if (zoneId) {
+          syncRoomSlabThickness(operations, zoneId, targetFloor.id)
+        }
       })
     }
   } catch (error) {

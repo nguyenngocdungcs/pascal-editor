@@ -2,6 +2,7 @@ import {
   planWallDivisions,
   planWallInsertion,
   planWallMerge,
+  setRoomFloorConstruction,
   type WallTopologyChanges,
 } from '@pascal-app/core'
 import {
@@ -28,6 +29,7 @@ import { readLotSummary } from '../../helpers/scene'
 import {
   DEFAULT_EXTERIOR_WALL_THICKNESS_M,
   DEFAULT_INTERIOR_WALL_THICKNESS_M,
+  DEFAULT_SLAB_THICKNESS_M,
   ROOM_MAX_NAME_LENGTH,
   roundToGrid,
 } from '../../helpers/units'
@@ -773,6 +775,51 @@ export function syncLevelOpenSides(
 
   if (changed) {
     syncLevelWallThicknesses(operations, levelId, lotBounds)
+    operations.deriveStructure([levelId])
+  }
+}
+
+/**
+ * Apply the MCP default slab thickness (`0.15 m`) to a room's floor construction
+ * via Pascal's `setRoomFloorConstruction` (or `zone.floor.thickness` for mezzanines).
+ */
+export function syncRoomSlabThickness(
+  operations: SceneOperations,
+  zoneId: AnyNodeId,
+  levelId: AnyNodeId,
+  thickness: number = DEFAULT_SLAB_THICKNESS_M,
+): void {
+  const zone = operations.getNode(zoneId) as ZoneNode | null
+  if (!zone) return
+
+  if (zone.floor?.support === 'open') {
+    if (zone.floor.thickness !== thickness) {
+      operations.updateNode(zoneId, {
+        floor: { ...zone.floor, thickness },
+      })
+      operations.deriveStructure([levelId])
+    }
+    return
+  }
+
+  const plan = setRoomFloorConstruction(operations.getNodes(), {
+    zoneId,
+    patch: { thickness },
+  })
+  if (plan.conflicts && plan.conflicts.length > 0) return
+  const patches: Patch[] = plan.changes.map((c) =>
+    c.op === 'create'
+      ? {
+          op: 'create' as const,
+          node: c.node,
+          parentId: (c.node.parentId ?? undefined) as AnyNodeId | undefined,
+        }
+      : c.op === 'delete'
+        ? { op: 'delete' as const, id: c.id as AnyNodeId, cascade: true }
+        : { op: 'update' as const, id: c.id as AnyNodeId, data: c.data },
+  )
+  if (patches.length > 0) {
+    operations.applyPatch(patches)
     operations.deriveStructure([levelId])
   }
 }

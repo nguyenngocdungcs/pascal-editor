@@ -50,6 +50,7 @@ import {
   suggestDuplicateRoomName,
   syncLevelOpenSides,
   syncLevelWallThicknesses,
+  syncRoomSlabThickness,
   unknownRoomError,
   validateRoomName,
 } from './helpers'
@@ -670,6 +671,7 @@ export async function handleUpdateRoom(
           })
         }
         syncLevelOpenSides(operations, targetFloor.id, lotBounds)
+        syncRoomSlabThickness(operations, activeZoneId, targetFloor.id)
       })
     }
   } catch (error) {

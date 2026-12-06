@@ -1087,5 +1087,25 @@ describe('Room MCP tools (Group 3)', () => {
         await server.close()
       }
     })
+
+    it('applies 0.15 m default slab thickness on ground and upper floors', async () => {
+      await handleCreateProject(operations, { name: 'Slab Test', lot: { width: 5, depth: 15 } })
+      await handleAddFloor(operations, { height: 3.3 })
+      await handleCreateRoom(operations, {
+        name: 'Ground Room',
+        floor: 0,
+        bss: { width: 'full', depth: 6, from: 'lot south edge' },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Upper Room',
+        floor: 1,
+        bss: { width: 'full', depth: 6, above: 'Ground Room' },
+      })
+      const slabs = operations.findNodes({ type: 'slab' }) as Array<{ thickness?: number }>
+      expect(slabs.length).toBeGreaterThanOrEqual(2)
+      for (const slab of slabs) {
+        expect(slab.thickness).toBeCloseTo(0.15, 5)
+      }
+    })
   })
 })
