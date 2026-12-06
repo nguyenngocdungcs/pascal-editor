@@ -6,6 +6,7 @@ import {
 } from '@modelcontextprotocol/server'
 import { createSceneOperations, type SceneBridge, type SceneOperations } from '@pascal-app/mcp'
 import type { SceneStore } from '@pascal-app/mcp/storage'
+import { registerCrossFloorTools } from './tools/cross-floor'
 import { registerFloorTools } from './tools/floors'
 import { registerOpeningTools } from './tools/openings'
 import { registerProjectLotTools } from './tools/project-lot'
@@ -44,6 +45,7 @@ export function createAiArchitectMcpServer(options: CreateAiArchitectMcpServerOp
   registerFloorTools(server, operations)
   registerRoomTools(server, operations)
   registerOpeningTools(server, operations)
+  registerCrossFloorTools(server, operations)
   registerReadCheckTools(server, operations)
 
   return server

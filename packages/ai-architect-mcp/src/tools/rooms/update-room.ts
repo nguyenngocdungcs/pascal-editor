@@ -19,6 +19,7 @@ import {
   formatWarningsLine,
   roundToGrid,
 } from '../../helpers/units'
+import { syncRenamedEntityInCrossFloorBss } from '../cross-floor/placement'
 import {
   getFloorLabel,
   getOrderedFloors,
@@ -380,6 +381,7 @@ export async function handleUpdateRoom(
         operations.updateNode(targetRoom.id, { name: nextName })
         syncRenamedRoomInBss(operations, targetRoom.name, nextName)
         syncRenamedRoomInOpenings(operations, targetRoom.name, nextName)
+        syncRenamedEntityInCrossFloorBss(operations, targetRoom.name, nextName)
       })
     }
 
@@ -484,6 +486,7 @@ export async function handleUpdateRoom(
               if (hasNewName && normalizeName(nextName) !== normalizeName(targetRoom.name)) {
                 syncRenamedRoomInBss(operations, targetRoom.name, nextName)
                 syncRenamedRoomInOpenings(operations, targetRoom.name, nextName)
+                syncRenamedEntityInCrossFloorBss(operations, targetRoom.name, nextName)
               }
               applyAgentOp(
                 operations,
@@ -547,6 +550,7 @@ export async function handleUpdateRoom(
               if (hasNewName && normalizeName(nextName) !== normalizeName(targetRoom.name)) {
                 syncRenamedRoomInBss(operations, targetRoom.name, nextName)
                 syncRenamedRoomInOpenings(operations, targetRoom.name, nextName)
+                syncRenamedEntityInCrossFloorBss(operations, targetRoom.name, nextName)
               }
               const delRes = applyAgentOp(
                 operations,
@@ -590,6 +594,7 @@ export async function handleUpdateRoom(
             if (hasNewName && normalizeName(nextName) !== normalizeName(targetRoom.name)) {
               syncRenamedRoomInBss(operations, targetRoom.name, nextName)
               syncRenamedRoomInOpenings(operations, targetRoom.name, nextName)
+              syncRenamedEntityInCrossFloorBss(operations, targetRoom.name, nextName)
             }
             const delRes = applyAgentOp(
               operations,

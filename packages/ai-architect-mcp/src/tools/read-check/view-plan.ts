@@ -1,20 +1,32 @@
 import type { McpServer } from '@modelcontextprotocol/server'
-import { containsPoint } from '@pascal-app/core'
-import type { DoorNode, WallNode, WindowNode, ZoneNode } from '@pascal-app/core/schema'
+import { containsPoint, stairFootprintAABB } from '@pascal-app/core'
+import type {
+  DoorNode,
+  FloorOpeningNode,
+  LevelNode,
+  StairNode,
+  WallNode,
+  WindowNode,
+  ZoneNode,
+} from '@pascal-app/core/schema'
+import { stairSegmentFootprints } from '@pascal-app/core/stair-footprint'
 import type { SceneOperations } from '@pascal-app/mcp'
 import { z } from 'zod'
 import { type ToolResult, toolSuccess } from '../../helpers/errors'
 import { formatNumber, roundToGrid, VIEW_PLAN_CELL_SIZE_M } from '../../helpers/units'
+import { isLightWellNode } from '../cross-floor/placement'
+import { formatStairLayoutLabel, inferStairShapeFromNode } from '../cross-floor/stair-bss'
 import {
   type FloorTarget,
   getFloorDisplayName,
   getFloorLabel,
   getOrderedFloors,
+  isAiArchitectRoofFloor,
   noActiveProjectError,
   resolveFloorTarget,
   unknownFloorError,
 } from '../floors/helpers'
-import { polygonBounds } from '../rooms/bss'
+import { type LotBounds, polygonBounds, rectToPolygon } from '../rooms/bss'
 import { computeRoomMetrics, readLotBoundsForRooms, sortRoomsSpatial } from '../rooms/helpers'
 
 export type ViewPlanInput = {
@@ -28,6 +40,49 @@ function centerLabel(text: string, totalWidth: number): string {
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
+}
+
+function rasterizePolygonOnGrid(
+  grid: string[][],
+  polygon: readonly [number, number][],
+  glyph: string,
+  lotBounds: LotBounds,
+  cols: number,
+  rows: number,
+): void {
+  if (polygon.length < 3) return
+  const b = polygonBounds(polygon)
+  const minCol = clamp(Math.floor((b.minX - lotBounds.minX) / VIEW_PLAN_CELL_SIZE_M), 0, cols - 1)
+  const maxCol = clamp(Math.floor((b.maxX - lotBounds.minX) / VIEW_PLAN_CELL_SIZE_M), 0, cols - 1)
+  const minRow = clamp(Math.floor((b.minZ - lotBounds.minZ) / VIEW_PLAN_CELL_SIZE_M), 0, rows - 1)
+  const maxRow = clamp(Math.floor((b.maxZ - lotBounds.minZ) / VIEW_PLAN_CELL_SIZE_M), 0, rows - 1)
+  const ring = polygon.map(([x, z]): [number, number] => [x, z])
+  const poly = [{ outer: ring, holes: [] }]
+  let marked = false
+  for (let r = minRow; r <= maxRow; r++) {
+    const cz = lotBounds.minZ + (r + 0.5) * VIEW_PLAN_CELL_SIZE_M
+    for (let c = minCol; c <= maxCol; c++) {
+      const cx = lotBounds.minX + (c + 0.5) * VIEW_PLAN_CELL_SIZE_M
+      if (containsPoint(poly, [cx, cz])) {
+        grid[r]![c] = glyph
+        marked = true
+      }
+    }
+  }
+  if (!marked) {
+    const cx = (b.minX + b.maxX) / 2
+    const cz = (b.minZ + b.maxZ) / 2
+    if (
+      cx >= lotBounds.minX &&
+      cx <= lotBounds.maxX &&
+      cz >= lotBounds.minZ &&
+      cz <= lotBounds.maxZ
+    ) {
+      const c = clamp(Math.floor((cx - lotBounds.minX) / VIEW_PLAN_CELL_SIZE_M), 0, cols - 1)
+      const r = clamp(Math.floor((cz - lotBounds.minZ) / VIEW_PLAN_CELL_SIZE_M), 0, rows - 1)
+      grid[r]![c] = glyph
+    }
+  }
 }
 
 export async function handleViewPlan(
@@ -57,7 +112,33 @@ export async function handleViewPlan(
   )
   const floorWalls = operations.findNodes({ type: 'wall', parentId: targetFloor.id }) as WallNode[]
 
-  if (floorRooms.length === 0 && floorWalls.length === 0) {
+  const nodes = operations.getNodes()
+  const allStairs = operations.findNodes({ type: 'stair' }) as StairNode[]
+  const allFloorOpenings = operations.findNodes({ type: 'floor-opening' }) as FloorOpeningNode[]
+
+  const floorLightWells = allFloorOpenings
+    .filter((o) => o.parentId === targetFloor.id && isLightWellNode(o))
+    .sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''))
+  const floorStairOpenings = allFloorOpenings
+    .filter(
+      (o) =>
+        o.parentId === targetFloor.id &&
+        o.source === 'stair' &&
+        o.drawnOn !== 'ceiling' &&
+        !isLightWellNode(o),
+    )
+    .sort((a, b) => a.id.localeCompare(b.id))
+  const floorStairs = allStairs
+    .filter((s) => (s.fromLevelId ?? s.parentId) === targetFloor.id)
+    .sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''))
+
+  if (
+    floorRooms.length === 0 &&
+    floorWalls.length === 0 &&
+    floorLightWells.length === 0 &&
+    floorStairOpenings.length === 0 &&
+    floorStairs.length === 0
+  ) {
     return toolSuccess(`${header}\nNo rooms on ${floorLabel} yet. Call create_room to add one.`)
   }
 
@@ -209,6 +290,76 @@ export async function handleViewPlan(
     }
   }
 
+  // 2c. Overlay cross-floor parts in priority order (later overwrites earlier):
+  //     1. 'L' (light wells)
+  //     2. 'O' (stair floor openings from the floor below)
+  //     3. 'S' (stairs starting on this floor)
+  const floorById = new Map<string, LevelNode>(orderedFloors.map((f) => [f.id, f]))
+  const stairById = new Map<string, StairNode>(allStairs.map((s) => [s.id, s]))
+
+  const lightWellLegendLines: string[] = []
+  for (const lw of floorLightWells) {
+    rasterizePolygonOnGrid(grid, lw.polygon, 'L', lotBounds, cols, rows)
+    const b = polygonBounds(lw.polygon)
+    const w = roundToGrid(b.maxX - b.minX)
+    const d = roundToGrid(b.maxZ - b.minZ)
+    lightWellLegendLines.push(
+      `- L: ${lw.name ?? 'Light Well'} (${floorLabel}, ${formatNumber(w)} x ${formatNumber(d)} m)`,
+    )
+  }
+
+  const stairOpeningLegendLines: string[] = []
+  const sortedStairOpenings = [...floorStairOpenings].sort((a, b) => {
+    const na = a.ownerId ? (stairById.get(a.ownerId)?.name ?? '') : ''
+    const nb = b.ownerId ? (stairById.get(b.ownerId)?.name ?? '') : ''
+    return na.localeCompare(nb)
+  })
+  for (const opening of sortedStairOpenings) {
+    rasterizePolygonOnGrid(grid, opening.polygon, 'O', lotBounds, cols, rows)
+    const owner = opening.ownerId ? stairById.get(opening.ownerId) : undefined
+    const ownerName = owner?.name ?? 'Stair'
+    const sourceFloor = owner ? floorById.get(owner.fromLevelId ?? owner.parentId ?? '') : undefined
+    const fromLabel = sourceFloor ? getFloorLabel(sourceFloor) : 'floor 0'
+    const b = polygonBounds(opening.polygon)
+    const w = Number((b.maxX - b.minX).toFixed(2))
+    const d = Number((b.maxZ - b.minZ).toFixed(2))
+    stairOpeningLegendLines.push(
+      `- O: Opening for ${ownerName} (from ${fromLabel}, ${formatNumber(w)} x ${formatNumber(d)} m)`,
+    )
+  }
+
+  const stairLegendLines: string[] = []
+  for (const stair of floorStairs) {
+    const segPolys = stairSegmentFootprints(stair, nodes)
+    const aabb = stairFootprintAABB(stair, nodes)
+    const polysToDraw =
+      segPolys.length > 0
+        ? segPolys
+        : aabb
+          ? [rectToPolygon({ minX: aabb.minX, maxX: aabb.maxX, minZ: aabb.minZ, maxZ: aabb.maxZ })]
+          : []
+    for (const poly of polysToDraw) {
+      rasterizePolygonOnGrid(grid, poly, 'S', lotBounds, cols, rows)
+    }
+
+    const inferred = inferStairShapeFromNode(stair, nodes)
+    const destFloor = stair.toLevelId ? (floorById.get(stair.toLevelId) ?? null) : null
+    const destSuffix = destFloor
+      ? isAiArchitectRoofFloor(destFloor)
+        ? 'roof'
+        : String(destFloor.level)
+      : 'none'
+    const spanLabel = isAiArchitectRoofFloor(targetFloor)
+      ? `roof -> ${destSuffix}`
+      : `floor ${targetFloor.level} -> ${destSuffix}`
+    const dirLabel = inferred.turn ? `${inferred.climb} -> ${inferred.turn}` : inferred.climb
+    const w = aabb ? Number((aabb.maxX - aabb.minX).toFixed(2)) : inferred.width
+    const d = aabb ? Number((aabb.maxZ - aabb.minZ).toFixed(2)) : 0
+    stairLegendLines.push(
+      `- S: ${stair.name ?? 'Stair'} (${spanLabel}, ${formatStairLayoutLabel(inferred.layout)}, climbs ${dirLabel}, ${formatNumber(w)} x ${formatNumber(d)} m)`,
+    )
+  }
+
   // 3. Place room codes R1, R2, ... centered inside each room
   const legendLines: string[] = []
   floorRooms.forEach((room, index) => {
@@ -234,12 +385,21 @@ export async function handleViewPlan(
       Math.max(0, cols - code.length),
     )
 
-    // Prefer an interior row without wall '#' overlap if possible
+    // Prefer an interior row without wall '#' or opening/cross-floor overlap if possible
     const canPlaceAt = (r: number, startC: number): boolean => {
       if (r < 0 || r >= rows || startC < 0 || startC + code.length > cols) return false
       for (let k = 0; k < code.length; k++) {
         const cell = grid[r]![startC + k]
-        if (cell === '#' || cell === 'D' || cell === 'W') return false
+        if (
+          cell === '#' ||
+          cell === 'D' ||
+          cell === 'W' ||
+          cell === 'S' ||
+          cell === 'O' ||
+          cell === 'L'
+        ) {
+          return false
+        }
       }
       return true
     }
@@ -284,6 +444,18 @@ export async function handleViewPlan(
     planLines.push('', 'Openings:', ...openingLegendLines)
   }
 
+  if (stairLegendLines.length > 0) {
+    planLines.push('', 'Stairs:', ...stairLegendLines)
+  }
+
+  if (stairOpeningLegendLines.length > 0) {
+    planLines.push('', 'Stair openings:', ...stairOpeningLegendLines)
+  }
+
+  if (lightWellLegendLines.length > 0) {
+    planLines.push('', 'Light wells:', ...lightWellLegendLines)
+  }
+
   return toolSuccess(planLines.join('\n'))
 }
 
@@ -293,7 +465,7 @@ export function registerViewPlanTool(server: McpServer, operations: SceneOperati
     {
       title: 'View floor plan',
       description:
-        'Render an ASCII 2D floor plan of a floor (1 char = 0.25 m, north at top, south/street at bottom) with lot border, walls (#), doors (D), windows (W), empty space (.), room codes, and legend.',
+        'Render an ASCII 2D floor plan of a floor (1 char = 0.25 m, north at top, south/street at bottom) with lot border, walls (#), doors (D), windows (W), stairs (S), stair openings (O), light wells (L), empty space (.), room codes, and legend.',
       inputSchema: z.object({
         floor: z
           .union([z.number().int(), z.literal('roof')])

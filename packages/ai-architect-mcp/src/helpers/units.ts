@@ -20,6 +20,9 @@ export const DEFAULT_WINDOW_WIDTH_M = 1.2
 export const DEFAULT_WINDOW_HEIGHT_M = 1.4
 export const DEFAULT_WINDOW_SILL_M = 0.9
 export const DEFAULT_EDGE_ALIGN_OFFSET_M = 0.2
+export const DEFAULT_STAIR_WIDTH_M = 0.9
+export const STAIR_MIN_WIDTH_M = 0.6
+export const LIGHT_WELL_MIN_SIZE_M = 0.6
 
 /**
  * Round a length in meters to the nearest 0.05 m multiple,

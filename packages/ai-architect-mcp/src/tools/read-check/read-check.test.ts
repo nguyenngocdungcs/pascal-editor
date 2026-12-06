@@ -25,6 +25,7 @@ import type {
 import type { ToolErrorPayload, ToolResult } from '../../helpers/errors'
 import { createIsolatedSceneRuntime } from '../../helpers/scene'
 import { createAiArchitectMcpServer } from '../../server'
+import { handleCreateLightWell, handleCreateStair } from '../cross-floor'
 import { handleAddFloor } from '../floors'
 import { handleCreateOpening } from '../openings'
 import { handleCreateProject } from '../project-lot'
@@ -581,6 +582,180 @@ describe('Read & Check MCP tools (Group 8 v1)', () => {
 
       expect(getText(await handleCheckDesign(operations, {}))).toBe(
         'Design check passed: 0 warnings.',
+      )
+    })
+  })
+
+  describe('view_plan & check_design (Group 8 v3)', () => {
+    it('renders S, O, L on ASCII plan with S > O > L priority and adds Stairs, Stair openings, Light wells legends', async () => {
+      await handleCreateProject(operations, { name: 'Plan v3 House', lot: { width: 5, depth: 20 } })
+      await handleAddFloor(operations, {}) // floor 1
+      await handleAddFloor(operations, {}) // floor 2
+
+      await handleCreateRoom(operations, {
+        name: 'Hall 0',
+        floor: 0,
+        bss: { width: 'full', depth: 5.0, from: 'lot south edge', gap: 3.0 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Hall 1',
+        floor: 1,
+        bss: { above: 'Hall 0' },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Hall 2',
+        floor: 2,
+        bss: { above: 'Hall 1' },
+      })
+
+      getText(
+        await handleCreateStair(operations, {
+          name: 'Stair 1',
+          floor: 0,
+          bss: { in: 'Hall 0', align: 'west', layout: 'u', climb: 'north', turn: 'east' },
+        }),
+      )
+      getText(
+        await handleCreateStair(operations, {
+          name: 'Stair 2',
+          floor: 1,
+          bss: { above: 'Stair 1' },
+        }),
+      )
+      getText(
+        await handleCreateLightWell(operations, {
+          name: 'Light Well 1',
+          floor: 1,
+          bss: { width: 1.5, depth: 2.0, in: 'Hall 1', align: 'east' },
+        }),
+      )
+
+      // Floor 0 has S (Stair 1)
+      const plan0 = getText(await handleViewPlan(operations, { floor: 0 }))
+      assertNoInternalTerminology(plan0)
+      expect(plan0).toContain('S')
+      expect(plan0).toContain('Stairs:')
+      expect(plan0).toContain('- S: Stair 1 (floor 0 -> 1, U-shape, climbs north -> east,')
+      expect(plan0).not.toContain('Stair openings:')
+      expect(plan0).not.toContain('Light wells:')
+
+      // Floor 1 has L (Light Well 1), O (Opening for Stair 1), and S (Stair 2) stacked on O -> S overwrites O
+      const plan1 = getText(await handleViewPlan(operations, { floor: 1 }))
+      assertNoInternalTerminology(plan1)
+      expect(plan1).toContain('L')
+      expect(plan1).toContain('S')
+      expect(plan1).toContain('Stairs:')
+      expect(plan1).toContain('- S: Stair 2 (floor 1 -> 2, U-shape, climbs north -> east,')
+      expect(plan1).toContain('Stair openings:')
+      expect(plan1).toContain('- O: Opening for Stair 1 (from floor 0,')
+      expect(plan1).toContain('Light wells:')
+      expect(plan1).toContain('- L: Light Well 1 (floor 1, 1.5 x 2.0 m)')
+
+      // Floor 2 (top floor) has O (Opening for Stair 2) with no stair on top
+      const plan2 = getText(await handleViewPlan(operations, { floor: 2 }))
+      assertNoInternalTerminology(plan2)
+      expect(plan2).toContain('O')
+      expect(plan2).toContain('Stair openings:')
+      expect(plan2).toContain('- O: Opening for Stair 2 (from floor 1,')
+      expect(plan2).not.toContain('Stairs:')
+
+      // Stacked valid layout should have 0 warnings (no false cross_floor_overlap between Stair 2 & Opening for Stair 1, and no false stair_wall_collision on perimeter walls)
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+    })
+
+    it('detects cross_floor_outside_lot, cross_floor_overlap (including stair opening vs light well), and stair_wall_collision on both departure and destination floors', async () => {
+      await handleCreateProject(operations, {
+        name: 'Check v3 House',
+        lot: { width: 5, depth: 20 },
+      })
+      await handleAddFloor(operations, {}) // floor 1
+
+      await handleCreateRoom(operations, {
+        name: 'Hall 0',
+        floor: 0,
+        bss: { width: 'full', depth: 5.0, from: 'lot south edge', gap: 3.0 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Hall 1',
+        floor: 1,
+        bss: { above: 'Hall 0' },
+      })
+
+      // 1. Stair 1 inside Hall 0, aligned west
+      getText(
+        await handleCreateStair(operations, {
+          name: 'Stair 1',
+          floor: 0,
+          bss: { in: 'Hall 0', align: 'west', layout: 'u', climb: 'north', turn: 'east' },
+        }),
+      )
+
+      // 2. Stair 2 extending past east lot edge and overlapping Stair 1
+      getText(
+        await handleCreateStair(operations, {
+          name: 'Stair 2',
+          floor: 0,
+          bss: {
+            from: 'lot east edge',
+            gap: 0,
+            align: 'south',
+            layout: 'straight',
+            climb: 'north',
+          },
+        }),
+      )
+      const stair2 = operations.findNodes({ type: 'stair' }).find((s) => s.name === 'Stair 2')!
+      // Push Stair 2 past east edge by 0.4 m
+      operations.updateNode(stair2.id, { position: [2.9, 0, 5.0] })
+
+      // 3. Light Well 1 on floor 1 overlapping Opening for Stair 1
+      getText(
+        await handleCreateLightWell(operations, {
+          name: 'Light Well 1',
+          floor: 1,
+          bss: { width: 1.5, depth: 2.0, in: 'Hall 1', align: 'west' },
+        }),
+      )
+
+      // 4. Add a wall on floor 0 colliding with Stair 1 AND a wall on floor 1 colliding with Opening for Stair 1
+      const floors = (operations.findNodes({ type: 'level' }) as LevelNode[]).sort(
+        (a, b) => a.level - b.level,
+      )
+      operations.createNode(
+        WallNode.parse({
+          id: 'wall_f0_collide',
+          parentId: floors[0]!.id,
+          start: [-2.4, 4.5],
+          end: [0.0, 4.5],
+          thickness: 0.1,
+        }),
+        floors[0]!.id,
+      )
+      operations.createNode(
+        WallNode.parse({
+          id: 'wall_f1_collide',
+          parentId: floors[1]!.id,
+          start: [-1.5, 2.0],
+          end: [-1.5, 7.0],
+          thickness: 0.1,
+        }),
+        floors[1]!.id,
+      )
+
+      const report = getText(await handleCheckDesign(operations, {}))
+      assertNoInternalTerminology(report)
+      expect(report).toContain('[cross_floor_outside_lot] Floor 0: Stair "Stair 2" extends')
+      expect(report).toContain('past the east lot edge.')
+      expect(report).toContain(
+        '[cross_floor_overlap] Floor 1: Light well "Light Well 1" overlaps stair opening for "Stair 1".',
+      )
+      expect(report).toContain(
+        '[stair_wall_collision] Floor 0: Stair "Stair 1" collides with a wall on floor 0.',
+      )
+      expect(report).toContain(
+        '[stair_wall_collision] Floor 1: Stair opening for "Stair 1" collides with a wall on floor 1.',
       )
     })
   })

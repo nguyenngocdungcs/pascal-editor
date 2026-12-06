@@ -1,12 +1,30 @@
-import { area, checkOpeningWithinWall, findOpenWallEnds, intersection } from '@pascal-app/core'
+import {
+  area,
+  checkOpeningWithinWall,
+  containsPoint,
+  findOpenWallEnds,
+  intersection,
+  stairFootprintAABB,
+} from '@pascal-app/core'
 import { wallResolvedHeight } from '@pascal-app/core/agent-operations'
-import type { DoorNode, LevelNode, WallNode, WindowNode, ZoneNode } from '@pascal-app/core/schema'
+import type {
+  DoorNode,
+  FloorOpeningNode,
+  LevelNode,
+  StairNode,
+  WallNode,
+  WindowNode,
+  ZoneNode,
+} from '@pascal-app/core/schema'
+import { stairSegmentFootprints } from '@pascal-app/core/stair-footprint'
 import type { SceneOperations } from '@pascal-app/mcp'
 import { getSiteNode } from '../../helpers/scene'
 import { DEFAULT_INTERIOR_WALL_THICKNESS_M, formatNumber } from '../../helpers/units'
+import { isLightWellNode } from '../cross-floor/placement'
 import {
   type FloorTarget,
   getFloorDisplayName,
+  getFloorLabel,
   getOrderedFloors,
   isAiArchitectRoofFloor,
   resolveFloorTarget,
@@ -27,6 +45,9 @@ export type GeometryWarningCode =
   | 'open_wall'
   | 'opening_out_of_bounds'
   | 'opening_overlap'
+  | 'cross_floor_outside_lot'
+  | 'cross_floor_overlap'
+  | 'stair_wall_collision'
 
 export type GeometryWarning = {
   code: GeometryWarningCode
@@ -36,6 +57,7 @@ export type GeometryWarning = {
 
 const OVERLAP_MIN_AREA_M2 = 0.01
 const OUTSIDE_EPSILON_M = 0.01
+const WALL_SAMPLE_STEP_M = 0.05
 
 function warningFloorTitle(floor: LevelNode): string {
   return isAiArchitectRoofFloor(floor) ? getFloorDisplayName(floor) : `Floor ${floor.level}`
@@ -91,9 +113,83 @@ function maxOvershootSide(
   return { side: top.side, overshoot: Number(top.overshoot.toFixed(2)) }
 }
 
+function pointToSegmentDistance(
+  px: number,
+  pz: number,
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+): number {
+  const dx = bx - ax
+  const dz = bz - az
+  const lenSq = dx * dx + dz * dz
+  if (lenSq <= 1e-12) return Math.hypot(px - ax, pz - az)
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / lenSq))
+  return Math.hypot(px - (ax + t * dx), pz - (az + t * dz))
+}
+
+function minDistanceToPolygonBoundary(
+  point: readonly [number, number],
+  ring: readonly [number, number][],
+): number {
+  let minDist = Number.POSITIVE_INFINITY
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i]!
+    const b = ring[(i + 1) % ring.length]!
+    const d = pointToSegmentDistance(point[0], point[1], a[0], a[1], b[0], b[1])
+    if (d < minDist) minDist = d
+  }
+  return minDist
+}
+
+function wallCollidesWithPolygonInterior(
+  wall: WallNode,
+  polygons: readonly [number, number][][],
+  inset: number,
+): boolean {
+  const dx = wall.end[0] - wall.start[0]
+  const dz = wall.end[1] - wall.start[1]
+  const length = Math.hypot(dx, dz)
+  if (length <= 1e-6) return false
+  const steps = Math.max(4, Math.ceil(length / WALL_SAMPLE_STEP_M))
+
+  for (const poly of polygons) {
+    if (poly.length < 3) continue
+    const ring = poly.map(([x, z]): [number, number] => [x, z])
+    const wrapped = [{ outer: ring, holes: [] }]
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps
+      const pt: [number, number] = [wall.start[0] + dx * t, wall.start[1] + dz * t]
+      if (!containsPoint(wrapped, pt)) continue
+      if (minDistanceToPolygonBoundary(pt, ring) > inset) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function polygonsOverlapArea(
+  polysA: readonly [number, number][][],
+  polysB: readonly [number, number][][],
+): number {
+  let total = 0
+  for (const a of polysA) {
+    if (a.length < 3) continue
+    const ringA = a.map(([x, z]): [number, number] => [x, z])
+    for (const b of polysB) {
+      if (b.length < 3) continue
+      const ringB = b.map(([x, z]): [number, number] => [x, z])
+      total += area(intersection({ outer: ringA, holes: [] }, { outer: ringB, holes: [] }))
+    }
+  }
+  return total
+}
+
 /**
- * Run all v1 geometry checks (`room_overlap`, `outside_lot`, `open_wall`) on the active project
- * (optionally filtered to a single floor). Returns factual warnings without Pascal IDs.
+ * Run all v1–v3 geometry checks on the active project (optionally filtered to a single floor).
+ * Returns factual warnings without Pascal IDs.
  */
 export function checkDesignGeometry(
   operations: SceneOperations,
@@ -114,6 +210,9 @@ export function checkDesignGeometry(
   const allDoors = operations.findNodes({ type: 'door' }) as DoorNode[]
   const allWindows = operations.findNodes({ type: 'window' }) as WindowNode[]
   const allOpenings: Array<DoorNode | WindowNode> = [...allDoors, ...allWindows]
+  const allStairs = operations.findNodes({ type: 'stair' }) as StairNode[]
+  const allFloorOpenings = operations.findNodes({ type: 'floor-opening' }) as FloorOpeningNode[]
+  const stairById = new Map<string, StairNode>(allStairs.map((s) => [s.id, s]))
   const lotBounds = readSiteBounds(operations)
   const warnings: GeometryWarning[] = []
 
@@ -338,6 +437,185 @@ export function checkDesignGeometry(
             })
           }
         }
+      }
+    }
+
+    // 6, 7, 8 (Group 8 v3): cross_floor_outside_lot, cross_floor_overlap, stair_wall_collision
+    const floorStairs = allStairs
+      .filter((s) => (s.fromLevelId ?? s.parentId) === floor.id)
+      .sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''))
+    const floorLightWells = allFloorOpenings
+      .filter((o) => o.parentId === floor.id && isLightWellNode(o))
+      .sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''))
+    const floorStairOpenings = allFloorOpenings
+      .filter(
+        (o) =>
+          o.parentId === floor.id &&
+          o.source === 'stair' &&
+          o.drawnOn !== 'ceiling' &&
+          !isLightWellNode(o),
+      )
+      .sort((a, b) => a.id.localeCompare(b.id))
+
+    const stairPolysMap = new Map<string, [number, number][][]>()
+    for (const stair of floorStairs) {
+      const segPolys = stairSegmentFootprints(stair, nodes)
+      const aabb = stairFootprintAABB(stair, nodes)
+      const polys =
+        segPolys.length > 0
+          ? segPolys
+          : aabb
+            ? [
+                rectToPolygon({
+                  minX: aabb.minX,
+                  maxX: aabb.maxX,
+                  minZ: aabb.minZ,
+                  maxZ: aabb.maxZ,
+                }),
+              ]
+            : []
+      stairPolysMap.set(stair.id, polys)
+    }
+
+    // 6. cross_floor_outside_lot
+    if (lotBounds) {
+      for (const stair of floorStairs) {
+        const aabb = stairFootprintAABB(stair, nodes)
+        if (!aabb) continue
+        const outside = maxOvershootSide(aabb, lotBounds)
+        if (outside) {
+          warnings.push({
+            code: 'cross_floor_outside_lot',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Stair "${stair.name ?? 'Stair'}" extends ${formatNumber(outside.overshoot)} m past the ${outside.side} lot edge.`,
+          })
+        }
+      }
+      for (const lw of floorLightWells) {
+        if (lw.polygon.length < 3) continue
+        const bounds = polygonBounds(lw.polygon)
+        const outside = maxOvershootSide(bounds, lotBounds)
+        if (outside) {
+          warnings.push({
+            code: 'cross_floor_outside_lot',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Light well "${lw.name ?? 'Light Well'}" extends ${formatNumber(outside.overshoot)} m past the ${outside.side} lot edge.`,
+          })
+        }
+      }
+    }
+
+    // 7. cross_floor_overlap
+    // Stair vs Stair
+    for (let i = 0; i < floorStairs.length; i++) {
+      for (let j = i + 1; j < floorStairs.length; j++) {
+        const a = floorStairs[i]!
+        const b = floorStairs[j]!
+        const overlap = polygonsOverlapArea(
+          stairPolysMap.get(a.id) ?? [],
+          stairPolysMap.get(b.id) ?? [],
+        )
+        if (overlap > OVERLAP_MIN_AREA_M2) {
+          warnings.push({
+            code: 'cross_floor_overlap',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Stair "${b.name ?? 'Stair'}" overlaps stair "${a.name ?? 'Stair'}".`,
+          })
+        }
+      }
+    }
+
+    // Light well vs Light well
+    for (let i = 0; i < floorLightWells.length; i++) {
+      for (let j = i + 1; j < floorLightWells.length; j++) {
+        const a = floorLightWells[i]!
+        const b = floorLightWells[j]!
+        const overlap = polygonsOverlapArea([a.polygon], [b.polygon])
+        if (overlap > OVERLAP_MIN_AREA_M2) {
+          warnings.push({
+            code: 'cross_floor_overlap',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Light well "${b.name ?? 'Light Well'}" overlaps light well "${a.name ?? 'Light Well'}".`,
+          })
+        }
+      }
+    }
+
+    // Light well vs Stair (same floor)
+    for (const lw of floorLightWells) {
+      for (const stair of floorStairs) {
+        const overlap = polygonsOverlapArea([lw.polygon], stairPolysMap.get(stair.id) ?? [])
+        if (overlap > OVERLAP_MIN_AREA_M2) {
+          warnings.push({
+            code: 'cross_floor_overlap',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Light well "${lw.name ?? 'Light Well'}" overlaps stair "${stair.name ?? 'Stair'}".`,
+          })
+        }
+      }
+      // Light well vs Stair opening (from floor below)
+      for (const opening of floorStairOpenings) {
+        const overlap = polygonsOverlapArea([lw.polygon], [opening.polygon])
+        if (overlap > OVERLAP_MIN_AREA_M2) {
+          const ownerName = opening.ownerId
+            ? (stairById.get(opening.ownerId)?.name ?? 'Stair')
+            : 'Stair'
+          warnings.push({
+            code: 'cross_floor_overlap',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Light well "${lw.name ?? 'Light Well'}" overlaps stair opening for "${ownerName}".`,
+          })
+        }
+      }
+    }
+
+    // Stair opening vs Stair opening (from floor below, distinct owners)
+    for (let i = 0; i < floorStairOpenings.length; i++) {
+      for (let j = i + 1; j < floorStairOpenings.length; j++) {
+        const a = floorStairOpenings[i]!
+        const b = floorStairOpenings[j]!
+        if (a.ownerId && a.ownerId === b.ownerId) continue
+        const overlap = polygonsOverlapArea([a.polygon], [b.polygon])
+        if (overlap > OVERLAP_MIN_AREA_M2) {
+          const aName = a.ownerId ? (stairById.get(a.ownerId)?.name ?? 'Stair') : 'Stair'
+          const bName = b.ownerId ? (stairById.get(b.ownerId)?.name ?? 'Stair') : 'Stair'
+          warnings.push({
+            code: 'cross_floor_overlap',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Stair opening for "${bName}" overlaps stair opening for "${aName}".`,
+          })
+        }
+      }
+    }
+
+    // 8. stair_wall_collision (departure floor walls vs stair footprint, AND arrival floor walls vs stair opening)
+    const floorTag = getFloorLabel(floor)
+    for (const stair of floorStairs) {
+      const polys = stairPolysMap.get(stair.id) ?? []
+      if (polys.length === 0) continue
+      const collides = floorWalls.some((wall) => wallCollidesWithPolygonInterior(wall, polys, 0.02))
+      if (collides) {
+        warnings.push({
+          code: 'stair_wall_collision',
+          floorLabel: floorTitle,
+          message: `${floorTitle}: Stair "${stair.name ?? 'Stair'}" collides with a wall on ${floorTag}.`,
+        })
+      }
+    }
+
+    for (const opening of floorStairOpenings) {
+      const owner = opening.ownerId ? stairById.get(opening.ownerId) : undefined
+      const ownerName = owner?.name ?? 'Stair'
+      const openingInset = Math.max(0.02, (owner?.openingOffset ?? 0.08) + 0.02)
+      const collides = floorWalls.some((wall) =>
+        wallCollidesWithPolygonInterior(wall, [opening.polygon], openingInset),
+      )
+      if (collides) {
+        warnings.push({
+          code: 'stair_wall_collision',
+          floorLabel: floorTitle,
+          message: `${floorTitle}: Stair opening for "${ownerName}" collides with a wall on ${floorTag}.`,
+        })
       }
     }
   }
