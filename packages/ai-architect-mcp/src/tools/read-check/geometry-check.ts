@@ -7,21 +7,29 @@ import {
   stairFootprintAABB,
 } from '@pascal-app/core'
 import { wallResolvedHeight } from '@pascal-app/core/agent-operations'
-import type {
-  DoorNode,
-  FloorOpeningNode,
-  ItemNode,
-  LevelNode,
-  StairNode,
-  WallNode,
-  WindowNode,
-  ZoneNode,
+import {
+  type AnyNode,
+  type DoorNode,
+  type FloorOpeningNode,
+  type ItemNode,
+  isRailingWall,
+  type LevelNode,
+  type StairNode,
+  type WallNode,
+  type WindowNode,
+  type ZoneNode,
 } from '@pascal-app/core/schema'
 import { stairSegmentFootprints } from '@pascal-app/core/stair-footprint'
 import type { SceneOperations } from '@pascal-app/mcp'
 import { getSiteNode } from '../../helpers/scene'
 import { DEFAULT_INTERIOR_WALL_THICKNESS_M, formatNumber } from '../../helpers/units'
 import { isLightWellNode } from '../cross-floor/placement'
+import {
+  getAllFences,
+  getAllRoofs,
+  getRoofCoveredFloor,
+  getRoofWorldBounds,
+} from '../exterior/helpers'
 import {
   type FloorTarget,
   getFloorDisplayName,
@@ -59,6 +67,9 @@ export type GeometryWarningCode =
   | 'item_outside_lot'
   | 'item_overlap'
   | 'item_wall_collision'
+  | 'fence_outside_lot'
+  | 'roof_outside_lot'
+  | 'roof_unsupported'
 
 export type GeometryWarning = {
   code: GeometryWarningCode
@@ -224,6 +235,8 @@ export function checkDesignGeometry(
   const allStairs = operations.findNodes({ type: 'stair' }) as StairNode[]
   const allFloorOpenings = operations.findNodes({ type: 'floor-opening' }) as FloorOpeningNode[]
   const allItems = operations.findNodes({ type: 'item' }) as ItemNode[]
+  const allFences = getAllFences(operations)
+  const allRoofs = getAllRoofs(operations)
   const stairById = new Map<string, StairNode>(allStairs.map((s) => [s.id, s]))
   const lotBounds = readSiteBounds(operations)
   const warnings: GeometryWarning[] = []
@@ -231,7 +244,7 @@ export function checkDesignGeometry(
   for (const floor of targetFloors) {
     const floorTitle = warningFloorTitle(floor)
     const floorRooms = allRooms.filter((r) => r.parentId === floor.id)
-    const floorWalls = allWalls.filter((w) => w.parentId === floor.id)
+    const floorWalls = allWalls.filter((w) => w.parentId === floor.id && !isRailingWall(w))
 
     // 1. room_overlap: check polygon intersections on the same floor
     const reportedPairs = new Set<string>()
@@ -354,8 +367,10 @@ export function checkDesignGeometry(
       }
     }
 
-    // 3. open_wall: detect unclosed wall ends via @pascal-app/core
-    const openEnds = findOpenWallEnds(nodes, floor.id)
+    // 3. open_wall: detect unclosed wall ends via @pascal-app/core (excluding railing walls)
+    const openEnds = findOpenWallEnds(nodes, floor.id).filter(
+      (end) => !isRailingWall(nodes[end.wallId as keyof typeof nodes]),
+    )
     const openCountByWall = new Map<string, number>()
     for (const end of openEnds) {
       openCountByWall.set(end.wallId, (openCountByWall.get(end.wallId) ?? 0) + 1)
@@ -691,6 +706,82 @@ export function checkDesignGeometry(
           code: 'item_wall_collision',
           floorLabel: floorTitle,
           message: `${floorTitle}: Item "${itemName}" collides with a wall on ${floorTag}.`,
+        })
+      }
+    }
+
+    // 12, 13, 14 (Group 8 v5): fence_outside_lot, roof_outside_lot, roof_unsupported
+    const floorFences = allFences
+      .filter((entry) => entry.node.parentId === floor.id)
+      .sort((a, b) => (a.node.name ?? '').localeCompare(b.node.name ?? ''))
+
+    if (lotBounds) {
+      for (const entry of floorFences) {
+        const fenceBounds = {
+          minX: Math.min(entry.node.start[0], entry.node.end[0]),
+          maxX: Math.max(entry.node.start[0], entry.node.end[0]),
+          minZ: Math.min(entry.node.start[1], entry.node.end[1]),
+          maxZ: Math.max(entry.node.start[1], entry.node.end[1]),
+        }
+        const outside = maxOvershootSide(fenceBounds, lotBounds)
+        if (outside) {
+          warnings.push({
+            code: 'fence_outside_lot',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Fence "${entry.node.name ?? 'Fence'}" extends ${formatNumber(outside.overshoot)} m past the ${outside.side} lot edge.`,
+          })
+        }
+      }
+    }
+
+    const floorRoofs = allRoofs
+      .filter((roof) => getRoofCoveredFloor(roof, operations, orderedFloors)?.id === floor.id)
+      .sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''))
+
+    for (const roof of floorRoofs) {
+      const bounds = getRoofWorldBounds(roof, nodes as Readonly<Record<string, AnyNode>>)
+      if (!bounds) continue
+
+      if (lotBounds) {
+        const outside = maxOvershootSide(bounds.topBounds, lotBounds)
+        if (outside) {
+          warnings.push({
+            code: 'roof_outside_lot',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Roof "${roof.name ?? 'Roof'}" extends ${formatNumber(outside.overshoot)} m past the ${outside.side} lot edge.`,
+          })
+        }
+      }
+
+      const core = bounds.coreBounds
+      const eps = 0.05
+      const hasRoomUnder = floorRooms.some((room) => {
+        if (room.polygon.length < 3) return false
+        const rb = polygonBounds(room.polygon)
+        return (
+          rb.maxX >= core.minX - eps &&
+          rb.minX <= core.maxX + eps &&
+          rb.maxZ >= core.minZ - eps &&
+          rb.minZ <= core.maxZ + eps
+        )
+      })
+      const hasWallUnder = floorWalls.some((wall) => {
+        const wMinX = Math.min(wall.start[0], wall.end[0])
+        const wMaxX = Math.max(wall.start[0], wall.end[0])
+        const wMinZ = Math.min(wall.start[1], wall.end[1])
+        const wMaxZ = Math.max(wall.start[1], wall.end[1])
+        return (
+          wMaxX >= core.minX - eps &&
+          wMinX <= core.maxX + eps &&
+          wMaxZ >= core.minZ - eps &&
+          wMinZ <= core.maxZ + eps
+        )
+      })
+      if (!hasRoomUnder && !hasWallUnder) {
+        warnings.push({
+          code: 'roof_unsupported',
+          floorLabel: floorTitle,
+          message: `${floorTitle}: Roof "${roof.name ?? 'Roof'}" has no rooms or walls underneath on ${floorTag}.`,
         })
       }
     }

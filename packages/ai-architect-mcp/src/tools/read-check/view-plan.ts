@@ -1,11 +1,13 @@
 import type { McpServer } from '@modelcontextprotocol/server'
 import { containsPoint, stairFootprintAABB } from '@pascal-app/core'
 import {
-  type AnyNodeId,
+  type AnyNode,
   type DoorNode,
+  type FenceNode,
   type FloorOpeningNode,
   getScaledDimensions,
   type ItemNode,
+  isRailingWall,
   type LevelNode,
   type StairNode,
   type WallNode,
@@ -19,6 +21,14 @@ import { type ToolResult, toolSuccess } from '../../helpers/errors'
 import { formatNumber, roundToGrid, VIEW_PLAN_CELL_SIZE_M } from '../../helpers/units'
 import { isLightWellNode } from '../cross-floor/placement'
 import { formatStairLayoutLabel, inferStairShapeFromNode } from '../cross-floor/stair-bss'
+import { getFenceGates, reconcileFenceBss } from '../exterior/fence-bss'
+import {
+  type FenceEntry,
+  getAllFences,
+  getAllRoofs,
+  getRoofCoveredFloor,
+} from '../exterior/helpers'
+import { reconcileRoofBss } from '../exterior/roof-bss'
 import {
   type FloorTarget,
   getFloorDisplayName,
@@ -128,9 +138,13 @@ export async function handleViewPlan(
       (z) => z.spaceRole === 'room' || z.spaceRole === undefined,
     ),
   )
-  const floorWalls = operations.findNodes({ type: 'wall', parentId: targetFloor.id }) as WallNode[]
+  const floorAllWalls = operations.findNodes({
+    type: 'wall',
+    parentId: targetFloor.id,
+  }) as WallNode[]
+  const floorWalls = floorAllWalls.filter((w) => !isRailingWall(w))
 
-  const nodes = operations.getNodes()
+  const nodes = operations.getNodes() as Readonly<Record<string, AnyNode>>
   const allStairs = operations.findNodes({ type: 'stair' }) as StairNode[]
   const allFloorOpenings = operations.findNodes({ type: 'floor-opening' }) as FloorOpeningNode[]
 
@@ -154,13 +168,23 @@ export async function handleViewPlan(
     .filter((item) => resolveItemFloorId(item, nodes) === targetFloor.id)
     .sort((a, b) => (a.name ?? a.asset.name).localeCompare(b.name ?? b.asset.name))
 
+  const floorFences: FenceEntry[] = getAllFences(operations)
+    .filter((entry) => entry.node.parentId === targetFloor.id)
+    .sort((a, b) => (a.node.name ?? '').localeCompare(b.node.name ?? ''))
+
+  const floorRoofs = getAllRoofs(operations)
+    .filter((roof) => getRoofCoveredFloor(roof, operations, orderedFloors)?.id === targetFloor.id)
+    .sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''))
+
   if (
     floorRooms.length === 0 &&
     floorWalls.length === 0 &&
     floorLightWells.length === 0 &&
     floorStairOpenings.length === 0 &&
     floorStairs.length === 0 &&
-    floorItems.length === 0
+    floorItems.length === 0 &&
+    floorFences.length === 0 &&
+    floorRoofs.length === 0
   ) {
     return toolSuccess(`${header}\nNo rooms on ${floorLabel} yet. Call create_room to add one.`)
   }
@@ -383,8 +407,113 @@ export async function handleViewPlan(
     )
   }
 
-  // 2d. Overlay floor-standing non-underlay items ('a'..'z', then '*') without overwriting '#', 'D', 'W', 'S', 'O', 'L'
-  const protectedGlyphs = new Set(['#', 'D', 'W', 'S', 'O', 'L'])
+  // 2d. Overlay fences/railings ('=') and gates ('G') without overwriting '#', 'D', 'W'
+  const wallOpeningGlyphs = new Set(['#', 'D', 'W'])
+  const fenceLegendLines: string[] = []
+  for (const entry of floorFences) {
+    const start = entry.node.start
+    const end = entry.node.end
+    const dx = end[0] - start[0]
+    const dz = end[1] - start[1]
+    const length = Math.hypot(dx, dz)
+    if (length > 1e-6) {
+      const steps = Math.max(1, Math.ceil(length / 0.05))
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps
+        const x = start[0] + dx * t
+        const z = start[1] + dz * t
+        if (
+          x < lotBounds.minX - 0.1 ||
+          x > lotBounds.maxX + 0.1 ||
+          z < lotBounds.minZ - 0.1 ||
+          z > lotBounds.maxZ + 0.1
+        ) {
+          continue
+        }
+        const c = clamp(
+          Math.floor((x - lotBounds.minX + 1e-6) / VIEW_PLAN_CELL_SIZE_M),
+          0,
+          cols - 1,
+        )
+        const r = clamp(
+          Math.floor((z - lotBounds.minZ + 1e-6) / VIEW_PLAN_CELL_SIZE_M),
+          0,
+          rows - 1,
+        )
+        if (!wallOpeningGlyphs.has(grid[r]![c]!)) {
+          grid[r]![c] = '='
+        }
+      }
+
+      if (entry.kind === 'fence') {
+        const gates = getFenceGates(entry.node as FenceNode, nodes)
+        const ux = dx / length
+        const uz = dz / length
+        for (const gate of gates) {
+          const spanStart = Math.max(0, gate.center - gate.width / 2)
+          const spanEnd = Math.min(length, gate.center + gate.width / 2)
+          const spanLen = Math.max(0, spanEnd - spanStart)
+          const gSteps = Math.max(1, Math.ceil(spanLen / 0.05))
+          for (let i = 0; i <= gSteps; i++) {
+            const s = spanStart + (spanLen * i) / gSteps
+            const x = start[0] + ux * s
+            const z = start[1] + uz * s
+            if (
+              x < lotBounds.minX - 0.1 ||
+              x > lotBounds.maxX + 0.1 ||
+              z < lotBounds.minZ - 0.1 ||
+              z > lotBounds.maxZ + 0.1
+            ) {
+              continue
+            }
+            const c = clamp(
+              Math.floor((x - lotBounds.minX + 1e-6) / VIEW_PLAN_CELL_SIZE_M),
+              0,
+              cols - 1,
+            )
+            const r = clamp(
+              Math.floor((z - lotBounds.minZ + 1e-6) / VIEW_PLAN_CELL_SIZE_M),
+              0,
+              rows - 1,
+            )
+            if (!wallOpeningGlyphs.has(grid[r]![c]!)) {
+              grid[r]![c] = 'G'
+            }
+          }
+        }
+      }
+    }
+
+    const reconciled = reconcileFenceBss({
+      entry,
+      operations,
+      targetFloor,
+      orderedFloors,
+      lotBounds,
+    })
+    const gateSuffix = reconciled.gateSummary ? `, ${reconciled.gateSummary}` : ''
+    fenceLegendLines.push(
+      `- =: ${entry.node.name ?? 'Fence'} (${reconciled.style}, ${formatNumber(reconciled.length)} m, height ${formatNumber(reconciled.height)} m${gateSuffix})`,
+    )
+  }
+
+  const roofLegendLines: string[] = []
+  for (const roof of floorRoofs) {
+    const reconciled = reconcileRoofBss({
+      roof,
+      operations,
+      coveredFloor: targetFloor,
+      orderedFloors,
+      lotBounds,
+    })
+    const pitchPart = reconciled.type === 'flat' ? '' : `, pitch ${reconciled.pitch} deg`
+    roofLegendLines.push(
+      `- ${roof.name ?? 'Roof'}: ${reconciled.type} (${reconciled.system})${pitchPart}, overhang ${formatNumber(reconciled.overhang)} m, ${reconciled.scopeSummary}`,
+    )
+  }
+
+  // 2e. Overlay floor-standing non-underlay items ('a'..'z', then '*') without overwriting '#', 'D', 'W', 'S', 'O', 'L', '=', 'G'
+  const protectedGlyphs = new Set(['#', 'D', 'W', 'S', 'O', 'L', '=', 'G'])
   const floorStandingNonUnderlay = floorItems.filter(
     (item) =>
       item.parentId === targetFloor.id && !item.asset.attachTo && !isFloorUnderlayItem(item),
@@ -398,7 +527,7 @@ export async function handleViewPlan(
     (item) =>
       item.parentId !== targetFloor.id &&
       item.parentId !== null &&
-      nodes[item.parentId as AnyNodeId]?.type === 'item',
+      nodes[item.parentId]?.type === 'item',
   )
 
   const itemLegendLines: string[] = []
@@ -438,7 +567,7 @@ export async function handleViewPlan(
     )
   }
   for (const item of surfaceItems) {
-    const host = item.parentId ? nodes[item.parentId as AnyNodeId] : undefined
+    const host = item.parentId ? nodes[item.parentId] : undefined
     const hostName = host?.name ?? 'surface'
     const dims = getScaledDimensions(item)
     const itemName = item.name ?? item.asset.name
@@ -483,7 +612,9 @@ export async function handleViewPlan(
           cell === 'W' ||
           cell === 'S' ||
           cell === 'O' ||
-          cell === 'L'
+          cell === 'L' ||
+          cell === '=' ||
+          cell === 'G'
         ) {
           return false
         }
@@ -563,6 +694,14 @@ export async function handleViewPlan(
     planLines.push('', 'Items:', ...itemLegendLines)
   }
 
+  if (fenceLegendLines.length > 0) {
+    planLines.push('', 'Fences & Railings:', ...fenceLegendLines)
+  }
+
+  if (roofLegendLines.length > 0) {
+    planLines.push('', 'Roofs:', ...roofLegendLines)
+  }
+
   return toolSuccess(planLines.join('\n'))
 }
 
@@ -572,7 +711,7 @@ export function registerViewPlanTool(server: McpServer, operations: SceneOperati
     {
       title: 'View floor plan',
       description:
-        'Render an ASCII 2D floor plan of a floor (1 char = 0.25 m, north at top, south/street at bottom) with lot border, walls (#), doors (D), windows (W), stairs (S), stair openings (O), light wells (L), floor items (a..z), empty space (.), room codes, and legend.',
+        'Render an ASCII 2D floor plan of a floor (1 char = 0.25 m, north at top, south/street at bottom) with lot border, walls (#), doors (D), windows (W), fences/railings (=), gates (G), stairs (S), stair openings (O), light wells (L), floor items (a..z), empty space (.), room codes, and legend.',
       inputSchema: z.object({
         floor: z
           .union([z.number().int(), z.literal('roof')])

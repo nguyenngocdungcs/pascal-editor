@@ -162,13 +162,16 @@ export function readLotSummary(operations: SceneOperations): {
 }
 
 /**
- * Count floors and rooms in the active project.
+ * Count user-visible floors (excluding Pascal technical roof containers) and rooms in the active project.
  */
 export function readProjectCounts(operations: SceneOperations): {
   floors: number
   rooms: number
 } {
-  const floors = operations.findNodes({ type: 'level' }).length
+  const levels = operations.findNodes({ type: 'level' }) as LevelNode[]
+  const floors = levels.filter(
+    (level) => !(level.metadata?.role === 'roof' && level.metadata?.aiArchitectRole !== 'roof'),
+  ).length
   const rooms = operations.findNodes({ type: 'zone' }).length
   return { floors, rooms }
 }

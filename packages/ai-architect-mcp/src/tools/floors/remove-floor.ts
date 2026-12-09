@@ -11,6 +11,7 @@ import {
   getFloorDisplayName,
   getFloorLabel,
   getOrderedFloors,
+  getPascalRoofContainerLevels,
   getTopStandardFloor,
   isAiArchitectRoofFloor,
   noActiveProjectError,
@@ -62,6 +63,7 @@ export async function handleRemoveFloor(
 
   const roomCount = countRoomsByFloor(operations).get(target.id) ?? 0
   const roof = !isRoof ? findRoofFloor(existingFloors) : undefined
+  const pascalContainers = getPascalRoofContainerLevels(operations)
   const previousGraph = operations.exportSceneGraph()
 
   operations.runAsSingleHistoryStep(() => {
@@ -69,6 +71,18 @@ export async function handleRemoveFloor(
     if (roof) {
       operations.updateNode(roof.id, { level: roof.level - 1 })
     }
+    const maxVisibleAfterRemove = existingFloors
+      .filter((f) => f.id !== target.id)
+      .reduce((max, f) => {
+        const effectiveLevel = roof && f.id === roof.id ? f.level - 1 : f.level
+        return Math.max(max, effectiveLevel)
+      }, 0)
+    pascalContainers.forEach((container, idx) => {
+      const nextLevel = maxVisibleAfterRemove + 1 + idx
+      if (container.level !== nextLevel) {
+        operations.updateNode(container.id, { level: nextLevel })
+      }
+    })
   })
 
   const saveErr = await saveDraftOrRollback(operations, 'remove_floor', previousGraph)

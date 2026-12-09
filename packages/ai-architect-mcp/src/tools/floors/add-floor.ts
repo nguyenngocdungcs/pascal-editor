@@ -18,6 +18,7 @@ import {
   getFloorDisplayName,
   getFloorMetrics,
   getOrderedFloors,
+  getPascalRoofContainerLevels,
   noActiveProjectError,
   readFloorElevations,
   saveDraftOrRollback,
@@ -68,19 +69,24 @@ export async function handleAddFloor(
   }
 
   const nodes = operations.getNodes()
-  // When inserting a standard floor under an existing roof, compute the new floor
-  // against the non-roof stack so addLevel targets the space below the roof.
+  const pascalContainers = getPascalRoofContainerLevels(operations)
+  const excludedIds = new Set<string>([
+    ...pascalContainers.map((c) => c.id),
+    ...(kind === 'standard' && existingRoof ? [existingRoof.id] : []),
+  ])
+  // Exclude Pascal technical roof container levels (and any existing roof terrace when inserting
+  // a standard floor underneath) so addLevel computes the next visible floor index cleanly.
   const planningNodes: Record<string, AnyNode> =
-    kind === 'standard' && existingRoof
+    excludedIds.size > 0
       ? Object.fromEntries(
           Object.entries(nodes)
-            .filter(([id]) => id !== existingRoof.id)
+            .filter(([id]) => !excludedIds.has(id))
             .map(([id, node]) => [
               id,
               node.type === 'building'
                 ? {
                     ...node,
-                    children: node.children.filter((childId) => childId !== existingRoof.id),
+                    children: node.children.filter((childId) => !excludedIds.has(childId)),
                   }
                 : node,
             ]),
@@ -125,6 +131,21 @@ export async function handleAddFloor(
       } else {
         operations.createNode(creation.node, creation.parentId as AnyNodeId | undefined)
       }
+    }
+
+    if (pascalContainers.length > 0) {
+      const maxVisibleLevel = Math.max(
+        targetIndex,
+        ...existingFloors.map((f) =>
+          kind === 'standard' && existingRoof && f.id === existingRoof.id ? f.level + 1 : f.level,
+        ),
+      )
+      pascalContainers.forEach((container, idx) => {
+        const nextLevel = maxVisibleLevel + 1 + idx
+        if (container.level !== nextLevel) {
+          operations.updateNode(container.id, { level: nextLevel })
+        }
+      })
     }
   })
 

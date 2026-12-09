@@ -11,6 +11,7 @@ import { z } from 'zod'
 import { type ToolErrorResult, type ToolResult, toolError, toolSuccess } from '../../helpers/errors'
 import { findClosestNames, normalizeName } from '../../helpers/names'
 import { formatNumber, formatWarningsLine } from '../../helpers/units'
+import { syncRenamedEntityInExteriorBss } from '../exterior/helpers'
 import {
   type FloorTarget,
   getFloorDisplayName,
@@ -367,6 +368,7 @@ export async function handleUpdateLightWell(
       if (hasNewName && nextName !== existingName) {
         syncRenamedEntityInCrossFloorBss(operations, existingName, nextName)
         syncRenamedEntityInItemBss(operations, existingName, nextName)
+        syncRenamedEntityInExteriorBss(operations, existingName, nextName)
       }
     })
   } catch (error) {

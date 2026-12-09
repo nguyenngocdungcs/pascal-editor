@@ -26,11 +26,31 @@ export function isAiArchitectRoofFloor(floor: LevelNode): boolean {
 }
 
 /**
- * Return all floors ordered bottom-to-top, with the roof floor always last.
+ * Whether a Pascal LevelNode is Pascal's internal technical roof container (`metadata.role === 'roof'`)
+ * created to hold `RoofNode` geometry above the building, distinct from the user-facing `"roof"` terrace floor.
+ */
+export function isPascalRoofContainerLevel(floor: LevelNode): boolean {
+  return floor.metadata?.role === AI_ARCHITECT_ROOF_ROLE && !isAiArchitectRoofFloor(floor)
+}
+
+/**
+ * Return all Pascal technical roof container levels ordered bottom-to-top.
+ */
+export function getPascalRoofContainerLevels(operations: SceneOperations): LevelNode[] {
+  return (operations.findNodes({ type: 'level' }) as LevelNode[])
+    .filter(isPascalRoofContainerLevel)
+    .sort((a, b) => a.level - b.level)
+}
+
+/**
+ * Return all user-visible floors ordered bottom-to-top, with the AI Architect roof floor always last
+ * and Pascal's internal technical roof container levels excluded.
  */
 export function getOrderedFloors(operations: SceneOperations): LevelNode[] {
-  const levels = operations.findNodes({ type: 'level' }) as LevelNode[]
-  return [...levels].sort((a, b) => {
+  const levels = (operations.findNodes({ type: 'level' }) as LevelNode[]).filter(
+    (floor) => !isPascalRoofContainerLevel(floor),
+  )
+  return levels.sort((a, b) => {
     const aRoof = isAiArchitectRoofFloor(a)
     const bRoof = isAiArchitectRoofFloor(b)
     if (aRoof !== bRoof) return aRoof ? 1 : -1

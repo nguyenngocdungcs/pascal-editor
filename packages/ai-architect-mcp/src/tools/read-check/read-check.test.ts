@@ -27,6 +27,7 @@ import type { ToolErrorPayload, ToolResult } from '../../helpers/errors'
 import { createIsolatedSceneRuntime } from '../../helpers/scene'
 import { createAiArchitectMcpServer } from '../../server'
 import { handleCreateLightWell, handleCreateStair } from '../cross-floor'
+import { handleCreateFence, handleCreateRoof } from '../exterior'
 import { handleAddFloor } from '../floors'
 import { handleCreateItem } from '../items'
 import { handleCreateOpening } from '../openings'
@@ -936,6 +937,139 @@ describe('Read & Check MCP tools (Group 8 v1)', () => {
         '[item_wall_collision] Floor 0: Item "Double Bed 1" collides with a wall on floor 0.',
       )
       expect(report).not.toContain('Air Conditioning 1')
+    })
+  })
+
+  describe('view_plan & check_design (Group 8 v5)', () => {
+    it('renders fences/railings (=), gates (G), and adds Fences & Railings + Roofs legends in view_plan without rendering railings as #', async () => {
+      await handleCreateProject(operations, { name: 'V5 Plan House', lot: { width: 5, depth: 20 } })
+      await handleCreateRoom(operations, {
+        name: 'Living Room',
+        bss: { width: 'full', depth: 5.0, from: 'lot south edge', gap: 3.0 },
+      })
+      getText(
+        await handleCreateFence(operations, {
+          name: 'Front Fence',
+          floor: 0,
+          style: 'slat',
+          bss: {
+            on: 'lot south edge',
+            height: 2.2,
+            gate: { width: 3.2, leaf: 'double', align: 'west' },
+          },
+        }),
+      )
+
+      await handleAddFloor(operations, { kind: 'standard' })
+      await handleCreateRoom(operations, {
+        name: 'Balcony 1',
+        floor: 1,
+        bss: { width: 'full', depth: 2.0, from: 'lot south edge', outdoor: true },
+      })
+      getText(
+        await handleCreateFence(operations, {
+          name: 'Balcony Railing',
+          floor: 1,
+          style: 'glass',
+          bss: { on: 'Balcony 1 / south', height: 1.1 },
+        }),
+      )
+      getText(
+        await handleCreateRoof(operations, {
+          name: 'Roof 1',
+          floor: 1,
+          type: 'gable',
+          bss: { cover: 'floor', pitch: 30, overhang: 0.6 },
+        }),
+      )
+
+      const plan0 = getText(await handleViewPlan(operations, { floor: 0 }))
+      assertNoInternalTerminology(plan0)
+      expect(plan0).toContain('=')
+      expect(plan0).toContain('G')
+      expect(plan0).toContain('Fences & Railings:')
+      expect(plan0).toContain('- =: Front Fence (slat, 5.0 m, height 2.2 m, double gate 3.2 m)')
+
+      const plan1 = getText(await handleViewPlan(operations, { floor: 1 }))
+      assertNoInternalTerminology(plan1)
+      expect(plan1).toContain('=')
+      expect(plan1).not.toContain('#') // Balcony 1 is outdoor and Balcony Railing is a railing wall, not a # wall
+      expect(plan1).toContain('Fences & Railings:')
+      expect(plan1).toContain('- =: Balcony Railing (glass, 4.8 m, height 1.1 m)')
+      expect(plan1).toContain('Roofs:')
+      expect(plan1).toContain(
+        '- Roof 1: gable (standard), pitch 30 deg, overhang 0.6 m, covering floor',
+      )
+    })
+
+    it('detects fence_outside_lot, roof_outside_lot, roof_unsupported and excludes railing walls from open_wall', async () => {
+      await handleCreateProject(operations, {
+        name: 'V5 Check House',
+        lot: { width: 5, depth: 20 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Living Room',
+        bss: { width: 'full', depth: 5.0, from: 'lot south edge', gap: 3.0 },
+      })
+
+      // Valid front fence on lot south edge must produce 0 warnings
+      getText(
+        await handleCreateFence(operations, {
+          name: 'Front Fence',
+          floor: 0,
+          style: 'slat',
+          bss: { on: 'lot south edge' },
+        }),
+      )
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+
+      // Open-ended U-shaped glass railing on floor 1 must NOT trigger open_wall
+      await handleAddFloor(operations, { kind: 'standard' })
+      getText(
+        await handleCreateFence(operations, {
+          name: 'Terrace Rail',
+          floor: 1,
+          style: 'glass',
+          bss: { from_point: { x: 0.5, z: 3.0 }, to_point: { x: 4.5, z: 3.0 } },
+        }),
+      )
+      expect(getText(await handleCheckDesign(operations, { floor: 1 }))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+
+      // 1. fence_outside_lot: extends 0.5 m past south lot edge
+      getText(
+        await handleCreateFence(operations, {
+          name: 'Bad Railing',
+          floor: 1,
+          style: 'glass',
+          bss: { from_point: { x: 0.5, z: -0.5 }, to_point: { x: 4.5, z: -0.5 } },
+        }),
+      )
+
+      // 2. roof_outside_lot: extends 0.6 m past east/west lot edge via overhang on full-lot room,
+      // AND 3. roof_unsupported: roof placed on floor 1 where there are no rooms or structural walls underneath
+      getText(
+        await handleCreateRoof(operations, {
+          name: 'Floating Roof',
+          floor: 1,
+          type: 'flat',
+          bss: { from: 'lot south edge', width: 'full', depth: 4.0, overhang: 0.6 },
+        }),
+      )
+
+      const report = getText(await handleCheckDesign(operations, { floor: 1 }))
+      assertNoInternalTerminology(report)
+      expect(report).toContain(
+        '[fence_outside_lot] Floor 1: Fence "Bad Railing" extends 0.5 m past the south lot edge.',
+      )
+      expect(report).toContain('[roof_outside_lot] Floor 1: Roof "Floating Roof" extends')
+      expect(report).toContain(
+        '[roof_unsupported] Floor 1: Roof "Floating Roof" has no rooms or walls underneath on floor 1.',
+      )
+      expect(report).not.toContain('[open_wall]')
     })
   })
 

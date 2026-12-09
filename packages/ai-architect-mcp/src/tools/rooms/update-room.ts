@@ -20,6 +20,7 @@ import {
   roundToGrid,
 } from '../../helpers/units'
 import { syncRenamedEntityInCrossFloorBss } from '../cross-floor/placement'
+import { syncRenamedEntityInExteriorBss } from '../exterior/helpers'
 import {
   getFloorLabel,
   getOrderedFloors,
@@ -385,6 +386,7 @@ export async function handleUpdateRoom(
         syncRenamedRoomInOpenings(operations, targetRoom.name, nextName)
         syncRenamedEntityInCrossFloorBss(operations, targetRoom.name, nextName)
         syncRenamedEntityInItemBss(operations, targetRoom.name, nextName)
+        syncRenamedEntityInExteriorBss(operations, targetRoom.name, nextName)
       })
     }
 
@@ -491,6 +493,7 @@ export async function handleUpdateRoom(
                 syncRenamedRoomInOpenings(operations, targetRoom.name, nextName)
                 syncRenamedEntityInCrossFloorBss(operations, targetRoom.name, nextName)
                 syncRenamedEntityInItemBss(operations, targetRoom.name, nextName)
+                syncRenamedEntityInExteriorBss(operations, targetRoom.name, nextName)
               }
               applyAgentOp(
                 operations,
@@ -556,6 +559,7 @@ export async function handleUpdateRoom(
                 syncRenamedRoomInOpenings(operations, targetRoom.name, nextName)
                 syncRenamedEntityInCrossFloorBss(operations, targetRoom.name, nextName)
                 syncRenamedEntityInItemBss(operations, targetRoom.name, nextName)
+                syncRenamedEntityInExteriorBss(operations, targetRoom.name, nextName)
               }
               const delRes = applyAgentOp(
                 operations,
@@ -601,6 +605,7 @@ export async function handleUpdateRoom(
               syncRenamedRoomInOpenings(operations, targetRoom.name, nextName)
               syncRenamedEntityInCrossFloorBss(operations, targetRoom.name, nextName)
               syncRenamedEntityInItemBss(operations, targetRoom.name, nextName)
+              syncRenamedEntityInExteriorBss(operations, targetRoom.name, nextName)
             }
             const delRes = applyAgentOp(
               operations,
