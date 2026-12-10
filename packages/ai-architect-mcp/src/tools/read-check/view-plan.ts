@@ -74,8 +74,10 @@ function rasterizePolygonOnGrid(
   rows: number,
   protectedGlyphs?: ReadonlySet<string>,
   holes: readonly (readonly [number, number][])[] = [],
-): void {
-  if (polygon.length < 3) return
+  conflictGlyphs?: ReadonlySet<string>,
+  conflictMarker?: string,
+): boolean {
+  if (polygon.length < 3) return false
   const b = polygonBounds(polygon)
   const minCol = clamp(Math.floor((b.minX - lotBounds.minX) / VIEW_PLAN_CELL_SIZE_M), 0, cols - 1)
   const maxCol = clamp(Math.floor((b.maxX - lotBounds.minX) / VIEW_PLAN_CELL_SIZE_M), 0, cols - 1)
@@ -85,14 +87,22 @@ function rasterizePolygonOnGrid(
   const holeRings = holes.map((h) => h.map(([x, z]): [number, number] => [x, z]))
   const poly = [{ outer: ring, holes: holeRings }]
   let marked = false
+  let conflicted = false
+  const writeCell = (r: number, c: number) => {
+    const existing = grid[r]![c]!
+    if (conflictMarker && conflictGlyphs?.has(existing)) {
+      grid[r]![c] = conflictMarker
+      conflicted = true
+    } else if (!protectedGlyphs?.has(existing)) {
+      grid[r]![c] = glyph
+    }
+  }
   for (let r = minRow; r <= maxRow; r++) {
     const cz = lotBounds.minZ + (r + 0.5) * VIEW_PLAN_CELL_SIZE_M
     for (let c = minCol; c <= maxCol; c++) {
       const cx = lotBounds.minX + (c + 0.5) * VIEW_PLAN_CELL_SIZE_M
       if (containsPoint(poly, [cx, cz])) {
-        if (!protectedGlyphs?.has(grid[r]![c]!)) {
-          grid[r]![c] = glyph
-        }
+        writeCell(r, c)
         marked = true
       }
     }
@@ -110,11 +120,10 @@ function rasterizePolygonOnGrid(
     ) {
       const c = clamp(Math.floor((cx - lotBounds.minX) / VIEW_PLAN_CELL_SIZE_M), 0, cols - 1)
       const r = clamp(Math.floor((cz - lotBounds.minZ) / VIEW_PLAN_CELL_SIZE_M), 0, rows - 1)
-      if (!protectedGlyphs?.has(grid[r]![c]!)) {
-        grid[r]![c] = glyph
-      }
+      writeCell(r, c)
     }
   }
+  return conflicted
 }
 
 export async function handleViewPlan(
@@ -516,8 +525,11 @@ export async function handleViewPlan(
     )
   }
 
-  // 2e. Overlay floor-standing non-underlay items ('a'..'z', then '*') without overwriting '#', 'D', 'W', 'S', 'O', 'L', '=', 'G'
-  const protectedGlyphs = new Set(['#', 'D', 'W', 'S', 'O', 'L', '=', 'G'])
+  // 2e. Overlay floor-standing non-underlay items ('a'..'z', then '*') without overwriting '#', 'D', 'W', '=', 'G',
+  //     and mark overlaps with stairs/openings/light wells ('S', 'O', 'L') as 'X'.
+  const protectedGlyphs = new Set(['#', 'D', 'W', '=', 'G'])
+  const crossFloorConflictGlyphs = new Set(['S', 'O', 'L', 'X'])
+  let hasCrossFloorItemConflict = false
   const floorStandingNonUnderlay = floorItems.filter(
     (item) =>
       item.parentId === targetFloor.id && !item.asset.attachTo && !isFloorUnderlayItem(item),
@@ -538,7 +550,19 @@ export async function handleViewPlan(
   floorStandingNonUnderlay.forEach((item, idx) => {
     const glyph = idx < 26 ? String.fromCharCode(97 + idx) : '*'
     const poly = itemFootprintPolygon(item)
-    rasterizePolygonOnGrid(grid, poly, glyph, lotBounds, cols, rows, protectedGlyphs)
+    const conflicted = rasterizePolygonOnGrid(
+      grid,
+      poly,
+      glyph,
+      lotBounds,
+      cols,
+      rows,
+      protectedGlyphs,
+      [],
+      crossFloorConflictGlyphs,
+      'X',
+    )
+    if (conflicted) hasCrossFloorItemConflict = true
     const dims = getScaledDimensions(item)
     const facing = yawToFacing(item.rotation[1] ?? 0)
     const itemName = item.name ?? item.asset.name
@@ -709,6 +733,10 @@ export async function handleViewPlan(
 
   if (roofLegendLines.length > 0) {
     planLines.push('', 'Roofs:', ...roofLegendLines)
+  }
+
+  if (hasCrossFloorItemConflict) {
+    planLines.push('', 'Conflicts:', '- X: Floor item overlaps stair / stair opening / light well')
   }
 
   return toolSuccess(planLines.join('\n'))

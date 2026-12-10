@@ -67,6 +67,7 @@ export type GeometryWarningCode =
   | 'stair_wall_collision'
   | 'item_outside_lot'
   | 'item_overlap'
+  | 'item_cross_floor_overlap'
   | 'item_wall_collision'
   | 'fence_outside_lot'
   | 'roof_outside_lot'
@@ -715,6 +716,45 @@ export function checkDesignGeometry(
             code: 'item_overlap',
             floorLabel: floorTitle,
             message: `${floorTitle}: Item "${bName}" overlaps "${aName}".`,
+          })
+        }
+      }
+    }
+
+    // 10b. item_cross_floor_overlap (floor-standing non-underlay items vs stairs, stair openings, light wells)
+    for (const item of floorStandingItems) {
+      const itemPoly = itemFootprintPolygon(item)
+      const itemName = item.name ?? item.asset.name
+      for (const stair of floorStairs) {
+        const overlap = polygonsOverlapArea([itemPoly], stairPolysMap.get(stair.id) ?? [])
+        if (overlap > OVERLAP_MIN_AREA_M2) {
+          warnings.push({
+            code: 'item_cross_floor_overlap',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Item "${itemName}" overlaps stair "${stair.name ?? 'Stair'}".`,
+          })
+        }
+      }
+      for (const opening of floorStairOpenings) {
+        const overlap = polygonsOverlapArea([itemPoly], [opening.polygon])
+        if (overlap > OVERLAP_MIN_AREA_M2) {
+          const ownerName = opening.ownerId
+            ? (stairById.get(opening.ownerId)?.name ?? 'Stair')
+            : 'Stair'
+          warnings.push({
+            code: 'item_cross_floor_overlap',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Item "${itemName}" overlaps stair opening for "${ownerName}".`,
+          })
+        }
+      }
+      for (const lw of floorLightWells) {
+        const overlap = polygonsOverlapArea([itemPoly], [lw.polygon])
+        if (overlap > OVERLAP_MIN_AREA_M2) {
+          warnings.push({
+            code: 'item_cross_floor_overlap',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Item "${itemName}" overlaps light well "${lw.name ?? 'Light Well'}".`,
           })
         }
       }

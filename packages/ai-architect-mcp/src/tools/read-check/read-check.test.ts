@@ -1123,6 +1123,59 @@ describe('Read & Check MCP tools (Group 8 v1)', () => {
         'Design check passed: 0 warnings.',
       )
     })
+
+    it('detects item_cross_floor_overlap (item vs stair/opening/light well) and marks X on view_plan', async () => {
+      await handleCreateProject(operations, {
+        name: 'Item CrossFloor Overlap',
+        lot: { width: 5, depth: 16 },
+      })
+      await handleAddFloor(operations, {})
+      await handleCreateRoom(operations, {
+        name: 'Main Ground',
+        floor: 0,
+        bss: { width: 'full', depth: 10.0, from: 'lot south edge', gap: 2.0 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Upper Hall',
+        floor: 1,
+        bss: { width: 'full', depth: 10.0, from: 'lot south edge', gap: 2.0 },
+      })
+      getText(
+        await handleCreateStair(operations, {
+          name: 'Main Stair',
+          floor: 0,
+          bss: {
+            in: 'Main Ground',
+            layout: 'u',
+            climb: 'east',
+            turn: 'north',
+            width: 0.9,
+            align: 'west',
+            gap: 0.05,
+          },
+        }),
+      )
+      // Place kitchen counter overlapping the stair on floor 0
+      getText(
+        await handleCreateItem(operations, {
+          name: 'Kitchen Counter',
+          asset: 'kitchen',
+          floor: 0,
+          bss: { against: 'Main Ground / west', align: 'center' },
+        }),
+      )
+
+      const checkText = getText(await handleCheckDesign(operations, {}))
+      expect(checkText).toContain('[item_cross_floor_overlap]')
+      expect(checkText).toContain('Item "Kitchen Counter" overlaps stair "Main Stair"')
+      assertNoInternalTerminology(checkText)
+
+      const plan0 = getText(await handleViewPlan(operations, { floor: 0 }))
+      expect(plan0).toContain('X')
+      expect(plan0).toContain('Conflicts:')
+      expect(plan0).toContain('- X: Floor item overlaps stair / stair opening / light well')
+      assertNoInternalTerminology(plan0)
+    })
   })
 
   describe('MCP protocol integration', () => {
