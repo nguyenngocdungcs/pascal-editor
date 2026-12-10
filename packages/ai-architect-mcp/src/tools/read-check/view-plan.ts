@@ -1,8 +1,15 @@
 import type { McpServer } from '@modelcontextprotocol/server'
-import { containsPoint, polygonInteriorPoint, stairFootprintAABB } from '@pascal-app/core'
+import {
+  containsPoint,
+  polygonInteriorPoint,
+  resolveElevatorServiceLevels,
+  rotateXZ,
+  stairFootprintAABB,
+} from '@pascal-app/core'
 import {
   type AnyNode,
   type DoorNode,
+  type ElevatorNode,
   type FenceNode,
   type FloorOpeningNode,
   getScaledDimensions,
@@ -18,9 +25,21 @@ import { stairSegmentFootprints } from '@pascal-app/core/stair-footprint'
 import type { SceneOperations } from '@pascal-app/mcp'
 import { z } from 'zod'
 import { type ToolResult, toolSuccess } from '../../helpers/errors'
-import { formatNumber, roundToGrid, VIEW_PLAN_CELL_SIZE_M } from '../../helpers/units'
-import { isLightWellNode } from '../cross-floor/placement'
-import { formatStairLayoutLabel, inferStairShapeFromNode } from '../cross-floor/stair-bss'
+import {
+  DEFAULT_ELEVATOR_SHAFT_WALL_M,
+  formatNumber,
+  roundToGrid,
+  VIEW_PLAN_CELL_SIZE_M,
+} from '../../helpers/units'
+import { rotationRadToDoorFacing } from '../cross-floor/elevator-bss'
+import { getElevatorOuterPolygon, isLightWellNode } from '../cross-floor/placement'
+import {
+  cardinalOpposite,
+  cardinalToArrow,
+  formatStairLayoutLabel,
+  inferStairShapeFromNode,
+  resolveStairEntryExit,
+} from '../cross-floor/stair-bss'
 import { getFenceGates, reconcileFenceBss } from '../exterior/fence-bss'
 import {
   type FenceEntry,
@@ -159,6 +178,7 @@ export async function handleViewPlan(
 
   const nodes = operations.getNodes() as Readonly<Record<string, AnyNode>>
   const allStairs = operations.findNodes({ type: 'stair' }) as StairNode[]
+  const allElevators = operations.findNodes({ type: 'elevator' }) as ElevatorNode[]
   const allFloorOpenings = operations.findNodes({ type: 'floor-opening' }) as FloorOpeningNode[]
 
   const floorLightWells = allFloorOpenings
@@ -175,6 +195,13 @@ export async function handleViewPlan(
     .sort((a, b) => a.id.localeCompare(b.id))
   const floorStairs = allStairs
     .filter((s) => (s.fromLevelId ?? s.parentId) === targetFloor.id)
+    .sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''))
+  const floorElevators = allElevators
+    .filter((e) =>
+      resolveElevatorServiceLevels(e, nodes as Record<string, AnyNode>).some(
+        (l) => l.id === targetFloor.id,
+      ),
+    )
     .sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''))
   const allItems = operations.findNodes({ type: 'item' }) as ItemNode[]
   const floorItems = allItems
@@ -195,6 +222,7 @@ export async function handleViewPlan(
     floorLightWells.length === 0 &&
     floorStairOpenings.length === 0 &&
     floorStairs.length === 0 &&
+    floorElevators.length === 0 &&
     floorItems.length === 0 &&
     floorFences.length === 0 &&
     floorRoofs.length === 0
@@ -353,9 +381,28 @@ export async function handleViewPlan(
   // 2c. Overlay cross-floor parts in priority order (later overwrites earlier):
   //     1. 'L' (light wells)
   //     2. 'O' (stair floor openings from the floor below)
-  //     3. 'S' (stairs starting on this floor)
+  //     3. 'S' (stairs starting on this floor, with climb/exit arrows ^ v > <)
+  //     4. 'E' (elevators serving this floor, with door arrow ^ v > <)
   const floorById = new Map<string, LevelNode>(orderedFloors.map((f) => [f.id, f]))
   const stairById = new Map<string, StairNode>(allStairs.map((s) => [s.id, s]))
+
+  const placeArrowOnCell = (
+    wx: number,
+    wz: number,
+    arrow: string,
+    expectedGlyph: string,
+  ): { r: number; c: number } | null => {
+    if (wx < lotBounds.minX || wx > lotBounds.maxX || wz < lotBounds.minZ || wz > lotBounds.maxZ) {
+      return null
+    }
+    const c = clamp(Math.floor((wx - lotBounds.minX) / VIEW_PLAN_CELL_SIZE_M), 0, cols - 1)
+    const r = clamp(Math.floor((wz - lotBounds.minZ) / VIEW_PLAN_CELL_SIZE_M), 0, rows - 1)
+    if (grid[r]![c] === expectedGlyph) {
+      grid[r]![c] = arrow
+      return { r, c }
+    }
+    return null
+  }
 
   const lightWellLegendLines: string[] = []
   for (const lw of floorLightWells) {
@@ -403,6 +450,29 @@ export async function handleViewPlan(
     }
 
     const inferred = inferStairShapeFromNode(stair, nodes)
+    const access = resolveStairEntryExit(stair, nodes)
+    if (access) {
+      const climbArrow = cardinalToArrow(cardinalOpposite(access.entry.facing))
+      let footCell: { r: number; c: number } | null = null
+      for (const dist of [0.2, 0.35, 0.1]) {
+        const fx = access.entry.point[0] - access.entry.outwardVector[0] * dist
+        const fz = access.entry.point[1] - access.entry.outwardVector[1] * dist
+        footCell = placeArrowOnCell(fx, fz, climbArrow, 'S')
+        if (footCell) break
+      }
+      if (inferred.layout !== 'straight') {
+        const exitArrow = cardinalToArrow(access.exit.facing)
+        for (const dist of [0.2, 0.35, 0.1]) {
+          const hx = access.exit.point[0] - access.exit.outwardVector[0] * dist
+          const hz = access.exit.point[1] - access.exit.outwardVector[1] * dist
+          const c = clamp(Math.floor((hx - lotBounds.minX) / VIEW_PLAN_CELL_SIZE_M), 0, cols - 1)
+          const r = clamp(Math.floor((hz - lotBounds.minZ) / VIEW_PLAN_CELL_SIZE_M), 0, rows - 1)
+          if (footCell && footCell.r === r && footCell.c === c) continue
+          if (placeArrowOnCell(hx, hz, exitArrow, 'S')) break
+        }
+      }
+    }
+
     const destFloor = stair.toLevelId ? (floorById.get(stair.toLevelId) ?? null) : null
     const destSuffix = destFloor
       ? isAiArchitectRoofFloor(destFloor)
@@ -413,10 +483,52 @@ export async function handleViewPlan(
       ? `roof -> ${destSuffix}`
       : `floor ${targetFloor.level} -> ${destSuffix}`
     const dirLabel = inferred.turn ? `${inferred.climb} -> ${inferred.turn}` : inferred.climb
+    const wellPart =
+      inferred.wellWidth && inferred.wellWidth > 0
+        ? `, well ${formatNumber(inferred.wellWidth)} m`
+        : ''
+    const accessPart = access
+      ? `, entry from ${access.entry.facing}, exits ${access.exit.facing}`
+      : ''
     const w = aabb ? Number((aabb.maxX - aabb.minX).toFixed(2)) : inferred.width
     const d = aabb ? Number((aabb.maxZ - aabb.minZ).toFixed(2)) : 0
     stairLegendLines.push(
-      `- S: ${stair.name ?? 'Stair'} (${spanLabel}, ${formatStairLayoutLabel(inferred.layout)}, climbs ${dirLabel}, ${formatNumber(w)} x ${formatNumber(d)} m)`,
+      `- S: ${stair.name ?? 'Stair'} (${spanLabel}, ${formatStairLayoutLabel(inferred.layout)}${wellPart}, climbs ${dirLabel}${accessPart}, ${formatNumber(w)} x ${formatNumber(d)} m)`,
+    )
+  }
+
+  const elevatorLegendLines: string[] = []
+  for (const elevator of floorElevators) {
+    const poly = getElevatorOuterPolygon(elevator)
+    rasterizePolygonOnGrid(grid, poly, 'E', lotBounds, cols, rows)
+
+    const doorFacing = rotationRadToDoorFacing(elevator.rotation ?? 0)
+    const doorArrow = cardinalToArrow(doorFacing)
+    const [dx, dz] = rotateXZ(0, -1, elevator.rotation ?? 0)
+    const wallThickness = Math.max(
+      elevator.shaftWallThickness ?? DEFAULT_ELEVATOR_SHAFT_WALL_M,
+      0.04,
+    )
+    const clearD = Math.max(elevator.shaftDepth ?? elevator.depth, elevator.depth, 0.8)
+    const outerHalfD = clearD / 2 + wallThickness
+    for (const inset of [0.12, 0.2, 0.05]) {
+      const mx = elevator.position[0] + dx * Math.max(0, outerHalfD - inset)
+      const mz = elevator.position[2] + dz * Math.max(0, outerHalfD - inset)
+      if (placeArrowOnCell(mx, mz, doorArrow, 'E')) break
+    }
+
+    const serviceLevels = resolveElevatorServiceLevels(elevator, nodes as Record<string, AnyNode>)
+    const fromL = serviceLevels[0]
+    const toL = serviceLevels.at(-1)
+    const fromShort = fromL ? (isAiArchitectRoofFloor(fromL) ? 'roof' : String(fromL.level)) : '0'
+    const toShort = toL ? (isAiArchitectRoofFloor(toL) ? 'roof' : String(toL.level)) : '1'
+    const b = polygonBounds(poly)
+    const w = roundToGrid(b.maxX - b.minX)
+    const d = roundToGrid(b.maxZ - b.minZ)
+    const skipped = (elevator.disabledLevelIds ?? []).includes(targetFloor.id)
+    const skipPart = skipped ? ', skipped' : ''
+    elevatorLegendLines.push(
+      `- E: ${elevator.name ?? 'Elevator'} (floors ${fromShort} -> ${toShort}, ${formatNumber(w)} x ${formatNumber(d)} m, door facing ${doorFacing}, ${elevator.shaftStyle ?? 'solid'}${skipPart})`,
     )
   }
 
@@ -528,7 +640,7 @@ export async function handleViewPlan(
   // 2e. Overlay floor-standing non-underlay items ('a'..'z', then '*') without overwriting '#', 'D', 'W', '=', 'G',
   //     and mark overlaps with stairs/openings/light wells ('S', 'O', 'L') as 'X'.
   const protectedGlyphs = new Set(['#', 'D', 'W', '=', 'G'])
-  const crossFloorConflictGlyphs = new Set(['S', 'O', 'L', 'X'])
+  const crossFloorConflictGlyphs = new Set(['S', 'O', 'L', 'E', '^', 'v', '>', '<', 'X'])
   let hasCrossFloorItemConflict = false
   const floorStandingNonUnderlay = floorItems.filter(
     (item) =>
@@ -646,6 +758,11 @@ export async function handleViewPlan(
           cell === 'S' ||
           cell === 'O' ||
           cell === 'L' ||
+          cell === 'E' ||
+          cell === '^' ||
+          cell === 'v' ||
+          cell === '>' ||
+          cell === '<' ||
           cell === '=' ||
           cell === 'G'
         ) {
@@ -723,6 +840,10 @@ export async function handleViewPlan(
     planLines.push('', 'Light wells:', ...lightWellLegendLines)
   }
 
+  if (elevatorLegendLines.length > 0) {
+    planLines.push('', 'Elevators:', ...elevatorLegendLines)
+  }
+
   if (itemLegendLines.length > 0) {
     planLines.push('', 'Items:', ...itemLegendLines)
   }
@@ -736,7 +857,11 @@ export async function handleViewPlan(
   }
 
   if (hasCrossFloorItemConflict) {
-    planLines.push('', 'Conflicts:', '- X: Floor item overlaps stair / stair opening / light well')
+    planLines.push(
+      '',
+      'Conflicts:',
+      '- X: Floor item overlaps stair / stair opening / light well / elevator',
+    )
   }
 
   return toolSuccess(planLines.join('\n'))
@@ -748,7 +873,7 @@ export function registerViewPlanTool(server: McpServer, operations: SceneOperati
     {
       title: 'View floor plan',
       description:
-        'Render an ASCII 2D floor plan of a floor (1 char = 0.25 m, north at top, south/street at bottom) with lot border, walls (#), doors (D), windows (W), fences/railings (=), gates (G), stairs (S), stair openings (O), light wells (L), floor items (a..z), empty space (.), room codes, and legend.',
+        'Render an ASCII 2D floor plan of a floor (1 char = 0.25 m, north at top, south/street at bottom) with lot border, walls (#), doors (D), windows (W), fences/railings (=), gates (G), stairs (S with arrows ^ v > <), stair openings (O), light wells (L), elevators (E with door arrows), floor items (a..z), empty space (.), room codes, and legend.',
       inputSchema: z.object({
         floor: z
           .union([z.number().int(), z.literal('roof')])

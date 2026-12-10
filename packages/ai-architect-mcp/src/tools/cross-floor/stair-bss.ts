@@ -1,11 +1,17 @@
-import { planStairPreset, stairFootprintAABB } from '@pascal-app/core'
+import {
+  planStairPreset,
+  resolveStairTotalRise,
+  resolveStairWalkingPaths,
+  rotateXZ,
+  stairFootprintAABB,
+} from '@pascal-app/core'
 import {
   type AnyNode,
   type LevelNode,
   StairNode,
   type StairRailingMode,
   StairRailingStyle,
-  type StairSegmentNode,
+  StairSegmentNode,
 } from '@pascal-app/core/schema'
 import { z } from 'zod'
 import { type ToolErrorResult, toolError } from '../../helpers/errors'
@@ -57,6 +63,7 @@ export type StairBssObject = {
   climb: CardinalDirection
   turn?: CardinalDirection
   width: number
+  well_width?: number
   steps?: number
   lower_steps?: number
   railing: StairRailing
@@ -122,6 +129,12 @@ export const StairBssInputSchema = z
       .number()
       .optional()
       .describe('Single-flight width in meters (>= 0.6, rounded to 0.05). Defaults to 0.9.'),
+    well_width: z
+      .number()
+      .optional()
+      .describe(
+        'Inner clear well gap between the two U-stair flights in meters (>= 0, rounded to 0.05). Requires layout: "u". Defaults to 0.',
+      ),
     steps: z
       .number()
       .optional()
@@ -161,6 +174,7 @@ const VALID_STAIR_BSS_KEYS = new Set<string>([
   'climb',
   'turn',
   'width',
+  'well_width',
   'steps',
   'lower_steps',
   'railing',
@@ -247,6 +261,7 @@ export type StairBssPreValidation = {
   explicitClimb?: CardinalDirection
   explicitTurn?: CardinalDirection
   explicitWidth?: number
+  explicitWellWidth?: number
   steps?: number
   lowerSteps?: number
   railing: StairRailing
@@ -406,6 +421,26 @@ export function preValidateStairBss(
     explicitWidth = roundToGrid(normalized.width)
   }
 
+  let explicitWellWidth: number | undefined
+  if (normalized.well_width !== undefined) {
+    if (
+      typeof normalized.well_width !== 'number' ||
+      !Number.isFinite(normalized.well_width) ||
+      normalized.well_width < 0 ||
+      normalized.well_width > LOT_MAX_M
+    ) {
+      return {
+        ok: false,
+        error: toolError(
+          'invalid_size',
+          `Invalid well_width (${String(normalized.well_width)}).`,
+          'Pass well_width as a non-negative number in meters (e.g. 0 or 1.6, rounded to 0.05 m).',
+        ),
+      }
+    }
+    explicitWellWidth = roundToGrid(normalized.well_width)
+  }
+
   let steps: number | undefined
   if (normalized.steps !== undefined) {
     if (
@@ -537,6 +572,7 @@ export function preValidateStairBss(
       explicitClimb,
       explicitTurn,
       explicitWidth,
+      explicitWellWidth,
       steps,
       lowerSteps,
       railing,
@@ -559,6 +595,7 @@ export function inferStairShapeFromNode(
   turn?: CardinalDirection
   pascalTurn?: 'left' | 'right'
   width: number
+  wellWidth?: number
   steps: number
   lowerSteps?: number
 } {
@@ -596,9 +633,17 @@ export function inferStairShapeFromNode(
     }
   }
 
+  let wellWidth: number | undefined
+  if (layout === 'u' && landings.length >= 3) {
+    const bridgeLen = roundToGrid(landings[1]!.length)
+    if (bridgeLen > 0) {
+      wellWidth = bridgeLen
+    }
+  }
+
   const turn = pascalTurn ? pascalTurnToCompass(climb, pascalTurn) : undefined
   const lowerSteps = flights.length >= 2 ? flights[0]!.stepCount : undefined
-  return { layout, climb, turn, pascalTurn, width, steps, lowerSteps }
+  return { layout, climb, turn, pascalTurn, width, wellWidth, steps, lowerSteps }
 }
 
 export type ResolvedStairPlan = {
@@ -746,6 +791,23 @@ export function resolveStairBssAndPlacement(params: {
     defaultsUsed.push(`width = ${formatNumber(DEFAULT_STAIR_WIDTH_M)} m`)
   }
 
+  let wellWidth = 0
+  if (pre.explicitWellWidth !== undefined) {
+    if (layout !== 'u') {
+      return {
+        ok: false,
+        error: toolError(
+          'invalid_parameter',
+          `"well_width" is only valid for "u" stairs, not "${layout}".`,
+          'Set layout: "u" explicitly when using "well_width", or remove "well_width".',
+        ),
+      }
+    }
+    wellWidth = pre.explicitWellWidth
+  } else if (layout === 'u' && belowInferred?.wellWidth && belowInferred.wellWidth > 0) {
+    wellWidth = belowInferred.wellWidth
+  }
+
   const minSteps = layout === 'straight' ? 2 : 4
   if (pre.steps !== undefined && pre.steps < minSteps) {
     return {
@@ -818,13 +880,38 @@ export function resolveStairBssAndPlacement(params: {
       stepCount: pre.steps,
       lowerStepCount: pre.lowerSteps,
     })
+    let segmentsForBox = plan.segments
+    let stairForBox = plan.stair
+    if (layout === 'u' && wellWidth > 0 && pascalTurn && plan.segments.length === 4) {
+      const [f1, l1, l2, f2] = plan.segments
+      const bridge = StairSegmentNode.parse({
+        parentId: plan.stair.id,
+        segmentType: 'landing',
+        visible: true,
+        position: [0, 0, 0],
+        rotation: 0,
+        attachmentSide: pascalTurn,
+        width,
+        length: wellWidth,
+        height: 0,
+        stepCount: 0,
+        fillToFloor: l1!.fillToFloor ?? plan.stair.fillToFloor,
+        thickness: l1!.thickness ?? plan.stair.thickness,
+      })
+      const updatedL2 = { ...l2!, attachmentSide: 'front' as const }
+      segmentsForBox = [f1!, l1!, bridge, updatedL2, f2!]
+      stairForBox = {
+        ...plan.stair,
+        children: segmentsForBox.map((s) => s.id),
+      }
+    }
     const proposed: Record<string, AnyNode> = {
       ...scratchNodes,
-      [plan.stair.id]: plan.stair,
+      [stairForBox.id]: stairForBox,
     }
-    for (const seg of plan.segments) proposed[seg.id] = seg
+    for (const seg of segmentsForBox) proposed[seg.id] = seg
     const localWorldBox = stairFootprintAABB(
-      { ...plan.stair, position: [0, 0, 0], rotation: rotationRad },
+      { ...stairForBox, position: [0, 0, 0], rotation: rotationRad },
       proposed,
     )
     return { plan, localWorldBox }
@@ -925,6 +1012,7 @@ export function resolveStairBssAndPlacement(params: {
     climb,
     ...(turn !== undefined ? { turn } : {}),
     width,
+    ...(wellWidth > 0 ? { well_width: wellWidth } : {}),
     ...(pre.steps !== undefined ? { steps: pre.steps } : {}),
     ...(pre.lowerSteps !== undefined ? { lower_steps: pre.lowerSteps } : {}),
     railing: pre.railing,
@@ -995,6 +1083,9 @@ export function reconcileStairBss(
     climb: inferred.climb,
     ...(inferred.turn !== undefined ? { turn: inferred.turn } : {}),
     width: inferred.width,
+    ...(inferred.layout === 'u' && inferred.wellWidth && inferred.wellWidth > 0
+      ? { well_width: inferred.wellWidth }
+      : {}),
     ...(explicitSteps !== undefined ? { steps: explicitSteps } : {}),
     ...(explicitLowerSteps !== undefined ? { lower_steps: explicitLowerSteps } : {}),
     railing,
@@ -1022,6 +1113,7 @@ export function computeStairSegmentsSummary(
   layout: StairLayout
   climb: CardinalDirection
   turn?: CardinalDirection
+  wellWidth?: number
 } {
   const aabb = stairFootprintAABB(stair, nodes)
   const inferred = inferStairShapeFromNode(stair, nodes)
@@ -1033,5 +1125,109 @@ export function computeStairSegmentsSummary(
     layout: inferred.layout,
     climb: inferred.climb,
     turn: inferred.turn,
+    wellWidth: inferred.wellWidth,
+  }
+}
+
+export function vectorToCardinal(dx: number, dz: number): CardinalDirection {
+  if (Math.abs(dx) >= Math.abs(dz)) {
+    return dx >= 0 ? 'east' : 'west'
+  }
+  return dz >= 0 ? 'south' : 'north'
+}
+
+export function cardinalToArrow(dir: CardinalDirection): '^' | 'v' | '>' | '<' {
+  switch (dir) {
+    case 'north':
+      return '^'
+    case 'south':
+      return 'v'
+    case 'east':
+      return '>'
+    case 'west':
+      return '<'
+  }
+}
+
+export function cardinalOpposite(dir: CardinalDirection): CardinalDirection {
+  switch (dir) {
+    case 'north':
+      return 'south'
+    case 'south':
+      return 'north'
+    case 'east':
+      return 'west'
+    case 'west':
+      return 'east'
+  }
+}
+
+export type StairAccessPoint = {
+  point: [number, number]
+  outwardVector: [number, number]
+  facing: CardinalDirection
+}
+
+export type StairEntryExitInfo = {
+  entry: StairAccessPoint
+  exit: StairAccessPoint
+}
+
+function normalizeVec2(dx: number, dz: number): [number, number] {
+  const len = Math.hypot(dx, dz)
+  if (len <= 1e-8) return [0, 0]
+  return [dx / len, dz / len]
+}
+
+/**
+ * Compute world-plan entry (foot) and exit (head) points and outward facing vectors
+ * from Pascal's `resolveStairWalkingPaths`.
+ */
+export function resolveStairEntryExit(
+  stair: StairNode,
+  nodes: Readonly<Record<string, AnyNode>>,
+): StairEntryExitInfo | null {
+  const segments = (stair.children ?? [])
+    .map((id) => nodes[id])
+    .filter((n): n is StairSegmentNode => n?.type === 'stair-segment')
+  if (segments.length === 0 && (stair.stairType ?? 'straight') === 'straight') return null
+
+  const totalRise = resolveStairTotalRise(stair, nodes as Record<string, AnyNode>)
+  const paths = resolveStairWalkingPaths(stair, segments, totalRise)
+  const flat = paths.flat()
+  if (flat.length < 2) return null
+
+  const toWorld = (lx: number, lz: number): [number, number] => {
+    const [rx, rz] = rotateXZ(lx, lz, stair.rotation ?? 0)
+    return [stair.position[0] + rx, stair.position[2] + rz]
+  }
+
+  const p0 = flat[0]!
+  const p1 = flat[1]!
+  const w0 = toWorld(p0[0], p0[2])
+  const w1 = toWorld(p1[0], p1[2])
+  const entryVec = normalizeVec2(w0[0] - w1[0], w0[1] - w1[1])
+
+  const pPrev = flat[flat.length - 2]!
+  const pLast = flat[flat.length - 1]!
+  const wPrev = toWorld(pPrev[0], pPrev[2])
+  const wLast = toWorld(pLast[0], pLast[2])
+  const exitVec = normalizeVec2(wLast[0] - wPrev[0], wLast[1] - wPrev[1])
+
+  if ((entryVec[0] === 0 && entryVec[1] === 0) || (exitVec[0] === 0 && exitVec[1] === 0)) {
+    return null
+  }
+
+  return {
+    entry: {
+      point: w0,
+      outwardVector: entryVec,
+      facing: vectorToCardinal(entryVec[0], entryVec[1]),
+    },
+    exit: {
+      point: wLast,
+      outwardVector: exitVec,
+      facing: vectorToCardinal(exitVec[0], exitVec[1]),
+    },
   }
 }

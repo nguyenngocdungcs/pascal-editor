@@ -26,7 +26,7 @@ import type {
 import type { ToolErrorPayload, ToolResult } from '../../helpers/errors'
 import { createIsolatedSceneRuntime } from '../../helpers/scene'
 import { createAiArchitectMcpServer } from '../../server'
-import { handleCreateLightWell, handleCreateStair } from '../cross-floor'
+import { handleCreateElevator, handleCreateLightWell, handleCreateStair } from '../cross-floor'
 import { handleCreateFence, handleCreateRoof } from '../exterior'
 import { handleAddFloor } from '../floors'
 import { handleCreateItem } from '../items'
@@ -598,7 +598,7 @@ describe('Read & Check MCP tools (Group 8 v1)', () => {
       await handleCreateRoom(operations, {
         name: 'Hall 0',
         floor: 0,
-        bss: { width: 'full', depth: 5.0, from: 'lot south edge', gap: 3.0 },
+        bss: { width: 'full', depth: 5.5, from: 'lot south edge', gap: 2.75 },
       })
       await handleCreateRoom(operations, {
         name: 'Hall 1',
@@ -678,7 +678,7 @@ describe('Read & Check MCP tools (Group 8 v1)', () => {
       await handleCreateRoom(operations, {
         name: 'Hall 0',
         floor: 0,
-        bss: { width: 'full', depth: 5.0, from: 'lot south edge', gap: 3.0 },
+        bss: { width: 'full', depth: 5.5, from: 'lot south edge', gap: 2.75 },
       })
       await handleCreateRoom(operations, {
         name: 'Hall 1',
@@ -1175,6 +1175,268 @@ describe('Read & Check MCP tools (Group 8 v1)', () => {
       expect(plan0).toContain('Conflicts:')
       expect(plan0).toContain('- X: Floor item overlaps stair / stair opening / light well')
       assertNoInternalTerminology(plan0)
+    })
+
+    it('detects stair_access_blocked at foot and head, and clears warning when a door opens the blocking wall', async () => {
+      await handleCreateProject(operations, {
+        name: 'Stair Access Test',
+        lot: { width: 8, depth: 16 },
+      })
+      await handleAddFloor(operations, {})
+
+      // Hall 0: x [-3.9, 3.9], z [-2.0, 4.0] (depth 6.0)
+      await handleCreateRoom(operations, {
+        name: 'Hall 0',
+        floor: 0,
+        bss: { width: 'full', depth: 6.0, from: 'lot south edge', gap: 4.0 },
+      })
+      // Hall 1: smaller room on floor 1 that ends before the stair head exit (depth 2.5 at north side)
+      await handleCreateRoom(operations, {
+        name: 'Upper Core',
+        floor: 1,
+        bss: { width: 'full', depth: 3.0, from: 'lot south edge', gap: 7.0 },
+      })
+
+      // Place straight stair flush against the south wall of Hall 0 (gap: 0.1 < 0.6 m), climbing north
+      getText(
+        await handleCreateStair(operations, {
+          name: 'Blocked Stair',
+          floor: 0,
+          bss: {
+            in: 'Hall 0',
+            align: 'south',
+            gap: 0.1,
+            layout: 'straight',
+            climb: 'north',
+            width: 1.0,
+          },
+        }),
+      )
+
+      const checkBlocked = getText(await handleCheckDesign(operations, {}))
+      expect(checkBlocked).toContain('[stair_access_blocked]')
+      expect(checkBlocked).toContain(
+        'Floor 0: Stair "Blocked Stair" entry (foot, facing south) is blocked by a wall within 0.6 m.',
+      )
+      expect(checkBlocked).toContain('Floor 1: Stair "Blocked Stair" exit (head, facing north)')
+      assertNoInternalTerminology(checkBlocked)
+
+      // Add a doorway on Hall 0 south wall in front of the stair foot -> clears foot wall blockage
+      getText(
+        await handleCreateOpening(operations, {
+          kind: 'door',
+          bss: { on: 'Hall 0 / south', align: 'center', width: 1.1, opening_kind: 'opening' },
+        }),
+      )
+      const checkAfterDoor = getText(await handleCheckDesign(operations, { floor: 0 }))
+      expect(checkAfterDoor).not.toContain('stair_access_blocked')
+    })
+
+    it('detects elevator_door_blocked, elevator_wall_collision, cross_floor_overlap, cross_floor_outside_lot, and skips disabled floors', async () => {
+      await handleCreateProject(operations, {
+        name: 'Elevator Check House',
+        lot: { width: 8, depth: 16 },
+      })
+      await handleAddFloor(operations, {}) // floor 1
+      await handleAddFloor(operations, {}) // floor 2
+
+      // Floor 0 & 2 have full 6 m rooms; floor 1 has a smaller room whose west wall cuts/blocks the elevator
+      await handleCreateRoom(operations, {
+        name: 'Ground Lobby',
+        floor: 0,
+        bss: { width: 'full', depth: 6.0, from: 'lot south edge', gap: 4.0 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Upper Lobby',
+        floor: 1,
+        bss: { width: 'full', depth: 6.0, from: 'lot south edge', gap: 4.0 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Top Lobby',
+        floor: 2,
+        bss: { width: 'full', depth: 6.0, from: 'lot south edge', gap: 4.0 },
+      })
+
+      // Elevator flush against south wall (gap 0.1 < 0.6 m) with door facing south -> blocked on floor 0 & 2, skipped on floor 1
+      getText(
+        await handleCreateElevator(operations, {
+          name: 'Blocked Lift',
+          bss: {
+            in: 'Ground Lobby',
+            align: 'south',
+            gap: 0.1,
+            width: 1.5,
+            depth: 1.5,
+            from_floor: 0,
+            to_floor: 2,
+            skip_floors: [1],
+            door_facing: 'south',
+            shaft_style: 'glass',
+          },
+        }),
+      )
+
+      const check1 = getText(await handleCheckDesign(operations, {}))
+      expect(check1).toContain('[elevator_door_blocked]')
+      expect(check1).toContain(
+        'Floor 0: Elevator "Blocked Lift" door (facing south) is blocked by a wall within 0.6 m.',
+      )
+      expect(check1).toContain(
+        'Floor 2: Elevator "Blocked Lift" door (facing south) is blocked by a wall within 0.6 m.',
+      )
+      // Floor 1 is skipped so elevator_door_blocked must NOT fire on Floor 1
+      expect(check1).not.toContain('Floor 1: Elevator "Blocked Lift" door')
+      assertNoInternalTerminology(check1)
+
+      // Add a door on Floor 0 south wall in front of Blocked Lift -> clears floor 0 elevator_door_blocked
+      getText(
+        await handleCreateOpening(operations, {
+          kind: 'door',
+          bss: { on: 'Ground Lobby / south', align: 'center', width: 1.2 },
+        }),
+      )
+      const checkFloor0 = getText(await handleCheckDesign(operations, { floor: 0 }))
+      expect(checkFloor0).not.toContain('elevator_door_blocked')
+
+      // Light well overlapping elevator on floor 1 -> cross_floor_overlap
+      getText(
+        await handleCreateLightWell(operations, {
+          name: 'Conflict Well',
+          floor: 1,
+          bss: { in: 'Upper Lobby', align: 'south', gap: 0.1, width: 1.5, depth: 1.5 },
+        }),
+      )
+      const checkOverlap = getText(await handleCheckDesign(operations, { floor: 1 }))
+      expect(checkOverlap).toContain('[cross_floor_overlap]')
+      expect(checkOverlap).toContain('Elevator "Blocked Lift" overlaps light well "Conflict Well"')
+
+      // Wall cutting across elevator on floor 1 -> elevator_wall_collision
+      const floors = (operations.findNodes({ type: 'level' }) as LevelNode[]).sort(
+        (a, b) => a.level - b.level,
+      )
+      operations.createNode(
+        WallNode.parse({
+          parentId: floors[1]!.id,
+          start: [-3.9, 3.0],
+          end: [3.9, 3.0],
+          thickness: 0.1,
+          height: 3.3,
+        }),
+        floors[1]!.id,
+      )
+      const checkWall = getText(await handleCheckDesign(operations, { floor: 1 }))
+      expect(checkWall).toContain('[elevator_wall_collision]')
+      expect(checkWall).toContain('Elevator "Blocked Lift" collides with a wall')
+
+      // Elevator extending past lot edge -> cross_floor_outside_lot
+      getText(
+        await handleCreateElevator(operations, {
+          name: 'Outside Lift',
+          bss: {
+            east_of: 'Ground Lobby',
+            align: 'north',
+            gap: 0.5,
+            width: 1.5,
+            depth: 1.5,
+            door_facing: 'west',
+          },
+        }),
+      )
+      const checkOutside = getText(await handleCheckDesign(operations, {}))
+      expect(checkOutside).toContain('[cross_floor_outside_lot]')
+      expect(checkOutside).toContain('Elevator "Outside Lift" extends')
+    })
+
+    it('allows U-stair with well_width wrapping an elevator with 0 false overlap/access warnings and renders E + arrows in view_plan', async () => {
+      await handleCreateProject(operations, {
+        name: 'Townhouse Core',
+        lot: { width: 8, depth: 20 },
+      })
+      await handleAddFloor(operations, {}) // floor 1
+      await handleAddFloor(operations, {}) // floor 2
+
+      await handleCreateRoom(operations, {
+        name: 'Core 0',
+        floor: 0,
+        bss: { width: 'full', depth: 8.0, from: 'lot south edge', gap: 4.0 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Core 1',
+        floor: 1,
+        bss: { above: 'Core 0' },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Core 2',
+        floor: 2,
+        bss: { above: 'Core 1' },
+      })
+
+      // U-stair centered in 8 m deep Core 0: leaves > 1.5 m clearance north and south
+      // width 0.9, well_width 1.6 -> outer width 3.4 m, center well x: [-0.8, +0.8]
+      getText(
+        await handleCreateStair(operations, {
+          name: 'Core Stair 1',
+          floor: 0,
+          bss: {
+            in: 'Core 0',
+            align: 'center',
+            layout: 'u',
+            climb: 'north',
+            turn: 'east',
+            width: 0.9,
+            well_width: 1.6,
+          },
+        }),
+      )
+
+      // Elevator 1.5 x 1.5 m centered inside the 1.6 m well, door facing south (open end of U-stair)
+      getText(
+        await handleCreateElevator(operations, {
+          name: 'Core Elevator',
+          bss: {
+            in: 'Core 0',
+            align: 'center',
+            width: 1.5,
+            depth: 1.5,
+            from_floor: 0,
+            to_floor: 2,
+            skip_floors: [1],
+            door_facing: 'south',
+            shaft_style: 'glass',
+          },
+        }),
+      )
+
+      // Must pass with 0 warnings: no false cross_floor_overlap with U-stair or its FloorOpeningNode on floor 1!
+      const checkRes = getText(await handleCheckDesign(operations, {}))
+      expect(checkRes).toBe('Design check passed: 0 warnings.')
+
+      // Verify view_plan on floor 0, 1, 2
+      const plan0 = getText(await handleViewPlan(operations, { floor: 0 }))
+      assertNoInternalTerminology(plan0)
+      expect(plan0).toContain('E')
+      expect(plan0).toContain('S')
+      expect(plan0).toContain('^')
+      expect(plan0).toContain('v')
+      expect(plan0).toContain('Stairs:')
+      expect(plan0).toContain('well 1.6 m')
+      expect(plan0).toContain('entry from south, exits south')
+      expect(plan0).toContain('Elevators:')
+      expect(plan0).toContain(
+        '- E: Core Elevator (floors 0 -> 2, 1.5 x 1.5 m, door facing south, glass)',
+      )
+
+      const plan1 = getText(await handleViewPlan(operations, { floor: 1 }))
+      assertNoInternalTerminology(plan1)
+      expect(plan1).toContain('E')
+      expect(plan1).toContain(
+        '- E: Core Elevator (floors 0 -> 2, 1.5 x 1.5 m, door facing south, glass, skipped)',
+      )
+
+      const plan2 = getText(await handleViewPlan(operations, { floor: 2 }))
+      assertNoInternalTerminology(plan2)
+      expect(plan2).toContain('E')
+      expect(plan2).toContain('Elevators:')
     })
   })
 

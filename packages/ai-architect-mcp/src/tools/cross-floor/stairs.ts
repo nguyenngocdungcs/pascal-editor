@@ -24,7 +24,9 @@ import { checkDesignGeometry, countNewWarnings } from '../read-check/geometry-ch
 import { isPlainObject } from '../rooms/bss'
 import { applyAgentOp, readLotBoundsForRooms, runScopedHistoryStep } from '../rooms/helpers'
 import {
+  applyUStairWellBridge,
   findDuplicateEntityName,
+  formatEntityKindLabel,
   generateDefaultEntityName,
   getAllNamedEntities,
   getAllStairs,
@@ -38,6 +40,7 @@ import {
   preValidateStairBss,
   reconcileStairBss,
   resolveStairBssAndPlacement,
+  resolveStairEntryExit,
   StairBssInputSchema,
   type StairBssObject,
 } from './stair-bss'
@@ -131,6 +134,22 @@ function formatDestinationLabel(nextFloor: LevelNode | null): string {
   return `to ${getFloorLabel(nextFloor)}`
 }
 
+function formatWellPart(wellWidth: number | undefined): string {
+  return wellWidth && wellWidth > 0 ? `, well ${formatNumber(wellWidth)} m` : ''
+}
+
+function formatStairAccessPart(
+  stair: StairNode | null,
+  nodes: Readonly<Record<string, unknown>>,
+  destFloor: LevelNode | null,
+): string {
+  if (!stair) return ''
+  const access = resolveStairEntryExit(stair, nodes as Parameters<typeof resolveStairEntryExit>[1])
+  if (!access) return ''
+  const exitDest = destFloor ? ` on ${getFloorLabel(destFloor)}` : ''
+  return `, entry from ${access.entry.facing}, exits ${access.exit.facing}${exitDest}`
+}
+
 export async function handleCreateStair(
   operations: SceneOperations,
   input: CreateStairInput,
@@ -180,7 +199,7 @@ export async function handleCreateStair(
       const suggested = suggestDuplicateEntityName(allEntities, stairName)
       return toolError(
         'duplicate_name',
-        `A ${dup.kind === 'light_well' ? 'light well' : dup.kind} named "${dup.name}" already exists in this project.`,
+        `A ${formatEntityKindLabel(dup.kind)} named "${dup.name}" already exists in this project.`,
         `Choose a unique name, such as "${suggested}".`,
       )
     }
@@ -229,10 +248,12 @@ export async function handleCreateStair(
       )
       createdStairId = res.stairId as AnyNodeId | undefined
       if (createdStairId) {
-        const node = operations.getNode(createdStairId) as StairNode | null
-        operations.updateNode(createdStairId, {
-          name: stairName,
-          metadata: { ...(node?.metadata ?? {}), bss: plan.bss },
+        applyUStairWellBridge({
+          operations,
+          stairId: createdStairId,
+          stairName,
+          bss: plan.bss,
+          pascalTurn: plan.pascalTurn,
         })
       }
     })
@@ -268,9 +289,11 @@ export async function handleCreateStair(
   const dirStr = plan.bss.turn
     ? `climbs ${plan.bss.climb} then turns ${plan.bss.turn}`
     : `climbs ${plan.bss.climb}`
+  const wellStr = formatWellPart(plan.bss.well_width)
+  const accessStr = formatStairAccessPart(createdNode, nodesAfter, nextFloor)
 
   const lines = [
-    `Created stair "${stairName}" on ${getFloorLabel(targetFloor)} (${formatDestinationLabel(nextFloor)}): ${formatStairLayoutLabel(plan.bss.layout)}, width ${formatNumber(plan.bss.width)} m, ${stepsStr}, ${dirStr}, footprint ${formatNumber(actualW)} x ${formatNumber(actualD)} m.`,
+    `Created stair "${stairName}" on ${getFloorLabel(targetFloor)} (${formatDestinationLabel(nextFloor)}): ${formatStairLayoutLabel(plan.bss.layout)}, width ${formatNumber(plan.bss.width)} m, ${stepsStr}, ${dirStr}, footprint ${formatNumber(actualW)} x ${formatNumber(actualD)} m${wellStr}${accessStr}.`,
     `BSS: ${JSON.stringify(plan.bss)}`,
   ]
   if (plan.defaultsUsed.length > 0) {
@@ -324,7 +347,7 @@ export async function handleUpdateStair(
       const suggested = suggestDuplicateEntityName(allEntitiesExcludingSelf, nextName)
       return toolError(
         'duplicate_name',
-        `A ${dup.kind === 'light_well' ? 'light well' : dup.kind} named "${dup.name}" already exists in this project.`,
+        `A ${formatEntityKindLabel(dup.kind)} named "${dup.name}" already exists in this project.`,
         `Choose a unique name, such as "${suggested}".`,
       )
     }
@@ -411,10 +434,12 @@ export async function handleUpdateStair(
         const createdId = res.stairId as AnyNodeId | undefined
         if (createdId) {
           activeStairId = createdId
-          const node = operations.getNode(createdId) as StairNode | null
-          operations.updateNode(createdId, {
-            name: nextName,
-            metadata: { ...(node?.metadata ?? {}), bss: plan.bss },
+          applyUStairWellBridge({
+            operations,
+            stairId: createdId,
+            stairName: nextName,
+            bss: plan.bss,
+            pascalTurn: plan.pascalTurn,
           })
         }
       } else if (hasNewName) {
@@ -462,10 +487,12 @@ export async function handleUpdateStair(
     hasNewName && normalizeName(nextName) !== normalizeName(existingName)
       ? `"${existingName}" -> "${nextName}"`
       : `"${nextName}"`
+  const wellStr = formatWellPart(finalBss.well_width)
+  const accessStr = formatStairAccessPart(updatedNode, nodesAfter, nextFloor)
 
   return toolSuccess(
     [
-      `Updated stair ${nameChangePart} on ${getFloorLabel(targetFloor)} (${formatDestinationLabel(nextFloor)}): ${formatStairLayoutLabel(finalBss.layout)}, width ${formatNumber(finalBss.width)} m, ${stepsStr}, ${dirStr}, footprint ${formatNumber(actualW)} x ${formatNumber(actualD)} m.`,
+      `Updated stair ${nameChangePart} on ${getFloorLabel(targetFloor)} (${formatDestinationLabel(nextFloor)}): ${formatStairLayoutLabel(finalBss.layout)}, width ${formatNumber(finalBss.width)} m, ${stepsStr}, ${dirStr}, footprint ${formatNumber(actualW)} x ${formatNumber(actualD)} m${wellStr}${accessStr}.`,
       `BSS: ${JSON.stringify(finalBss)}`,
       formatWarningsLine(newWarningsCount),
     ].join('\n'),
@@ -563,8 +590,10 @@ export async function handleListStairs(
       const stepsLabel =
         bss.steps !== undefined ? `${summary.steps} steps` : `${summary.steps} steps (auto)`
       const dirLabel = summary.turn ? `${summary.climb} -> ${summary.turn}` : summary.climb
+      const wellStr = formatWellPart(bss.well_width)
+      const accessStr = formatStairAccessPart(stair, nodes, destFloor)
       lines.push(
-        `- "${stair.name ?? 'Stair'}" (${destLabel}): ${formatStairLayoutLabel(summary.layout)}, width ${formatNumber(bss.width)} m, ${stepsLabel}, climbs ${dirLabel}, ${formatNumber(summary.width)} x ${formatNumber(summary.depth)} m`,
+        `- "${stair.name ?? 'Stair'}" (${destLabel}): ${formatStairLayoutLabel(summary.layout)}, width ${formatNumber(bss.width)} m, ${stepsLabel}, climbs ${dirLabel}, ${formatNumber(summary.width)} x ${formatNumber(summary.depth)} m${wellStr}${accessStr}`,
       )
       lines.push(`  bss: ${JSON.stringify(bss)}`)
     }

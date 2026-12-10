@@ -4,12 +4,16 @@ import {
   containsPoint,
   findOpenWallEnds,
   intersection,
+  resolveElevatorServiceLevels,
+  rotateXZ,
+  segmentsIntersect,
   stairFootprintAABB,
 } from '@pascal-app/core'
 import { wallResolvedHeight } from '@pascal-app/core/agent-operations'
 import {
   type AnyNode,
   type DoorNode,
+  type ElevatorNode,
   type FloorOpeningNode,
   type ItemNode,
   isRailingWall,
@@ -23,8 +27,18 @@ import { stairSegmentFootprints } from '@pascal-app/core/stair-footprint'
 import type { SceneOperations } from '@pascal-app/mcp'
 import { normalizeName } from '../../helpers/names'
 import { getSiteNode } from '../../helpers/scene'
-import { DEFAULT_INTERIOR_WALL_THICKNESS_M, formatNumber } from '../../helpers/units'
-import { isLightWellNode } from '../cross-floor/placement'
+import {
+  DEFAULT_ELEVATOR_SHAFT_WALL_M,
+  DEFAULT_INTERIOR_WALL_THICKNESS_M,
+  formatNumber,
+} from '../../helpers/units'
+import { rotationRadToDoorFacing } from '../cross-floor/elevator-bss'
+import {
+  getElevatorOuterBounds,
+  getElevatorOuterPolygon,
+  isLightWellNode,
+} from '../cross-floor/placement'
+import { resolveStairEntryExit } from '../cross-floor/stair-bss'
 import {
   getAllFences,
   getAllRoofs,
@@ -65,6 +79,9 @@ export type GeometryWarningCode =
   | 'cross_floor_outside_lot'
   | 'cross_floor_overlap'
   | 'stair_wall_collision'
+  | 'stair_access_blocked'
+  | 'elevator_door_blocked'
+  | 'elevator_wall_collision'
   | 'item_outside_lot'
   | 'item_overlap'
   | 'item_cross_floor_overlap'
@@ -82,6 +99,179 @@ export type GeometryWarning = {
 const OVERLAP_MIN_AREA_M2 = 0.01
 const OUTSIDE_EPSILON_M = 0.01
 const WALL_SAMPLE_STEP_M = 0.05
+const ACCESS_CLEARANCE_M = 0.6
+
+type SolidWallSegment = {
+  a: [number, number]
+  b: [number, number]
+  halfThickness: number
+}
+
+function getSolidWallSubsegments(
+  wall: WallNode,
+  doorsOnWall: readonly DoorNode[],
+): SolidWallSegment[] {
+  const dx = wall.end[0] - wall.start[0]
+  const dz = wall.end[1] - wall.start[1]
+  const length = Math.hypot(dx, dz)
+  if (length <= 1e-6) return []
+
+  const ux = dx / length
+  const uz = dz / length
+  const halfThickness = (wall.thickness ?? DEFAULT_INTERIOR_WALL_THICKNESS_M) / 2
+
+  const doorIntervals = doorsOnWall
+    .map((d): [number, number] => [
+      Math.max(0, d.position[0] - d.width / 2),
+      Math.min(length, d.position[0] + d.width / 2),
+    ])
+    .filter(([s, e]) => e - s > 1e-3)
+    .sort((x, y) => x[0] - y[0])
+
+  const mergedDoors: Array<[number, number]> = []
+  for (const [s, e] of doorIntervals) {
+    const last = mergedDoors.at(-1)
+    if (last && s <= last[1] + 1e-4) {
+      last[1] = Math.max(last[1], e)
+    } else {
+      mergedDoors.push([s, e])
+    }
+  }
+
+  let cursor = 0
+  const spans: Array<[number, number]> = []
+  for (const [s, e] of mergedDoors) {
+    if (s - cursor > 1e-3) spans.push([cursor, s])
+    cursor = Math.max(cursor, e)
+  }
+  if (length - cursor > 1e-3) spans.push([cursor, length])
+
+  return spans.map(([s, e]) => ({
+    a: [wall.start[0] + ux * s, wall.start[1] + uz * s],
+    b: [wall.start[0] + ux * e, wall.start[1] + uz * e],
+    halfThickness,
+  }))
+}
+
+function pointInAnyPolygonList(
+  pt: readonly [number, number],
+  polys: readonly [number, number][][],
+): boolean {
+  for (const poly of polys) {
+    if (poly.length < 3) continue
+    const ring = poly.map(([x, z]): [number, number] => [x, z])
+    if (containsPoint([{ outer: ring, holes: [] }], [pt[0], pt[1]])) {
+      return true
+    }
+  }
+  return false
+}
+
+function pointInAnyWalkableRoom(
+  pt: readonly [number, number],
+  rooms: readonly ZoneNode[],
+): boolean {
+  for (const room of rooms) {
+    if (room.hasFloor === false || room.polygon.length < 3) continue
+    if (containsPoint([{ outer: room.polygon, holes: room.holes ?? [] }], [pt[0], pt[1]])) {
+      return true
+    }
+  }
+  return false
+}
+
+function checkAccessClearance(params: {
+  origin: readonly [number, number]
+  dir: readonly [number, number]
+  clearance: number
+  lateralHalfWidth: number
+  solidWalls: readonly SolidWallSegment[]
+  lotBounds: LotBounds | null
+  obstacles: readonly { label: string; polys: [number, number][][] }[]
+  floorRooms: readonly ZoneNode[]
+  requireRoomFloor: boolean
+}): string | null {
+  const {
+    origin,
+    dir,
+    clearance,
+    lateralHalfWidth,
+    solidWalls,
+    lotBounds,
+    obstacles,
+    floorRooms,
+    requireRoomFloor,
+  } = params
+
+  const perp: [number, number] = [-dir[1], dir[0]]
+  const lateralOffsets = lateralHalfWidth > 1e-4 ? [-lateralHalfWidth, 0, lateralHalfWidth] : [0]
+
+  for (const off of lateralOffsets) {
+    const rayStart: [number, number] = [origin[0] + perp[0] * off, origin[1] + perp[1] * off]
+    const rayEnd: [number, number] = [
+      rayStart[0] + dir[0] * clearance,
+      rayStart[1] + dir[1] * clearance,
+    ]
+    for (const wall of solidWalls) {
+      if (segmentsIntersect(rayStart, rayEnd, wall.a, wall.b)) {
+        return `is blocked by a wall within ${formatNumber(clearance)} m`
+      }
+      for (const t of [0.1, 0.3, 0.5]) {
+        const px = rayStart[0] + dir[0] * (clearance * t)
+        const pz = rayStart[1] + dir[1] * (clearance * t)
+        if (
+          pointToSegmentDistance(px, pz, wall.a[0], wall.a[1], wall.b[0], wall.b[1]) <
+          Math.min(wall.halfThickness, 0.04)
+        ) {
+          return `is blocked by a wall within ${formatNumber(clearance)} m`
+        }
+      }
+    }
+  }
+
+  const probeEnd: [number, number] = [
+    origin[0] + dir[0] * clearance,
+    origin[1] + dir[1] * clearance,
+  ]
+  if (
+    lotBounds &&
+    (probeEnd[0] < lotBounds.minX - OUTSIDE_EPSILON_M ||
+      probeEnd[0] > lotBounds.maxX + OUTSIDE_EPSILON_M ||
+      probeEnd[1] < lotBounds.minZ - OUTSIDE_EPSILON_M ||
+      probeEnd[1] > lotBounds.maxZ + OUTSIDE_EPSILON_M)
+  ) {
+    return `extends outside the lot within ${formatNumber(clearance)} m`
+  }
+
+  for (const dist of [0.15, 0.3, 0.45, 0.6]) {
+    const pt: [number, number] = [origin[0] + dir[0] * dist, origin[1] + dir[1] * dist]
+    for (const obs of obstacles) {
+      if (pointInAnyPolygonList(pt, obs.polys)) {
+        return `is blocked by ${obs.label} within ${formatNumber(clearance)} m`
+      }
+    }
+  }
+
+  if (requireRoomFloor) {
+    const walkable = floorRooms.filter((r) => r.hasFloor !== false && r.polygon.length >= 3)
+    if (walkable.length > 0) {
+      const inEnd = pointInAnyWalkableRoom(probeEnd, walkable)
+      const inBefore = pointInAnyWalkableRoom(
+        [origin[0] + dir[0] * (clearance - 0.1), origin[1] + dir[1] * (clearance - 0.1)],
+        walkable,
+      )
+      const inAfter = pointInAnyWalkableRoom(
+        [origin[0] + dir[0] * (clearance + 0.1), origin[1] + dir[1] * (clearance + 0.1)],
+        walkable,
+      )
+      if (!inEnd && !(inBefore && inAfter)) {
+        return `has no landing floor within ${formatNumber(clearance)} m`
+      }
+    }
+  }
+
+  return null
+}
 
 function warningFloorTitle(floor: LevelNode): string {
   return isAiArchitectRoofFloor(floor) ? getFloorDisplayName(floor) : `Floor ${floor.level}`
@@ -235,11 +425,22 @@ export function checkDesignGeometry(
   const allWindows = operations.findNodes({ type: 'window' }) as WindowNode[]
   const allOpenings: Array<DoorNode | WindowNode> = [...allDoors, ...allWindows]
   const allStairs = operations.findNodes({ type: 'stair' }) as StairNode[]
+  const allElevators = operations.findNodes({ type: 'elevator' }) as ElevatorNode[]
   const allFloorOpenings = operations.findNodes({ type: 'floor-opening' }) as FloorOpeningNode[]
   const allItems = operations.findNodes({ type: 'item' }) as ItemNode[]
   const allFences = getAllFences(operations)
   const allRoofs = getAllRoofs(operations)
   const stairById = new Map<string, StairNode>(allStairs.map((s) => [s.id, s]))
+  const elevatorServiceMap = new Map<string, LevelNode[]>(
+    allElevators.map((e) => [
+      e.id,
+      resolveElevatorServiceLevels(e, nodes as Record<string, AnyNode>),
+    ]),
+  )
+  const elevatorPolyMap = new Map<string, [number, number][]>(
+    allElevators.map((e) => [e.id, getElevatorOuterPolygon(e)]),
+  )
+  const elevatorBoundsMap = new Map(allElevators.map((e) => [e.id, getElevatorOuterBounds(e)]))
   const lotBounds = readSiteBounds(operations)
   const warnings: GeometryWarning[] = []
 
@@ -501,6 +702,12 @@ export function checkDesignGeometry(
     const floorStairs = allStairs
       .filter((s) => (s.fromLevelId ?? s.parentId) === floor.id)
       .sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''))
+    const arrivingStairs = allStairs
+      .filter((s) => s.toLevelId === floor.id)
+      .sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''))
+    const floorElevators = allElevators
+      .filter((e) => (elevatorServiceMap.get(e.id) ?? []).some((l) => l.id === floor.id))
+      .sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''))
     const floorLightWells = allFloorOpenings
       .filter((o) => o.parentId === floor.id && isLightWellNode(o))
       .sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''))
@@ -515,7 +722,7 @@ export function checkDesignGeometry(
       .sort((a, b) => a.id.localeCompare(b.id))
 
     const stairPolysMap = new Map<string, [number, number][][]>()
-    for (const stair of floorStairs) {
+    for (const stair of allStairs) {
       const segPolys = stairSegmentFootprints(stair, nodes)
       const aabb = stairFootprintAABB(stair, nodes)
       const polys =
@@ -545,6 +752,20 @@ export function checkDesignGeometry(
             code: 'cross_floor_outside_lot',
             floorLabel: floorTitle,
             message: `${floorTitle}: Stair "${stair.name ?? 'Stair'}" extends ${formatNumber(outside.overshoot)} m past the ${outside.side} lot edge.`,
+          })
+        }
+      }
+      for (const elevator of floorElevators) {
+        const serviceLevels = elevatorServiceMap.get(elevator.id) ?? []
+        if (options.floor === undefined && serviceLevels[0]?.id !== floor.id) continue
+        const bounds = elevatorBoundsMap.get(elevator.id)
+        if (!bounds) continue
+        const outside = maxOvershootSide(bounds, lotBounds)
+        if (outside) {
+          warnings.push({
+            code: 'cross_floor_outside_lot',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Elevator "${elevator.name ?? 'Elevator'}" extends ${formatNumber(outside.overshoot)} m past the ${outside.side} lot edge.`,
           })
         }
       }
@@ -645,7 +866,69 @@ export function checkDesignGeometry(
       }
     }
 
-    // 8. stair_wall_collision (departure floor walls vs stair footprint, AND arrival floor walls vs stair opening)
+    // Elevator vs Elevator
+    for (let i = 0; i < floorElevators.length; i++) {
+      for (let j = i + 1; j < floorElevators.length; j++) {
+        const a = floorElevators[i]!
+        const b = floorElevators[j]!
+        const polyA = elevatorPolyMap.get(a.id)
+        const polyB = elevatorPolyMap.get(b.id)
+        if (!polyA || !polyB) continue
+        const overlap = polygonsOverlapArea([polyA], [polyB])
+        if (overlap > OVERLAP_MIN_AREA_M2) {
+          warnings.push({
+            code: 'cross_floor_overlap',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Elevator "${b.name ?? 'Elevator'}" overlaps elevator "${a.name ?? 'Elevator'}".`,
+          })
+        }
+      }
+    }
+
+    // Elevator vs Stair, Stair opening (via segment footprints to allow U-stair center well), and Light well
+    for (const elevator of floorElevators) {
+      const elevPoly = elevatorPolyMap.get(elevator.id)
+      if (!elevPoly) continue
+      const elevName = elevator.name ?? 'Elevator'
+
+      for (const stair of floorStairs) {
+        const overlap = polygonsOverlapArea([elevPoly], stairPolysMap.get(stair.id) ?? [])
+        if (overlap > OVERLAP_MIN_AREA_M2) {
+          warnings.push({
+            code: 'cross_floor_overlap',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Elevator "${elevName}" overlaps stair "${stair.name ?? 'Stair'}".`,
+          })
+        }
+      }
+
+      for (const opening of floorStairOpenings) {
+        const owner = opening.ownerId ? stairById.get(opening.ownerId) : undefined
+        const ownerPolys = owner ? (stairPolysMap.get(owner.id) ?? []) : []
+        const targetPolys = ownerPolys.length > 0 ? ownerPolys : [opening.polygon]
+        const overlap = polygonsOverlapArea([elevPoly], targetPolys)
+        if (overlap > OVERLAP_MIN_AREA_M2) {
+          warnings.push({
+            code: 'cross_floor_overlap',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Elevator "${elevName}" overlaps stair opening for "${owner?.name ?? 'Stair'}".`,
+          })
+        }
+      }
+
+      for (const lw of floorLightWells) {
+        const overlap = polygonsOverlapArea([elevPoly], [lw.polygon])
+        if (overlap > OVERLAP_MIN_AREA_M2) {
+          warnings.push({
+            code: 'cross_floor_overlap',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Elevator "${elevName}" overlaps light well "${lw.name ?? 'Light Well'}".`,
+          })
+        }
+      }
+    }
+
+    // 8. stair_wall_collision & elevator_wall_collision
     const floorTag = getFloorLabel(floor)
     for (const stair of floorStairs) {
       const polys = stairPolysMap.get(stair.id) ?? []
@@ -672,6 +955,139 @@ export function checkDesignGeometry(
           code: 'stair_wall_collision',
           floorLabel: floorTitle,
           message: `${floorTitle}: Stair opening for "${ownerName}" collides with a wall on ${floorTag}.`,
+        })
+      }
+    }
+
+    for (const elevator of floorElevators) {
+      const elevPoly = elevatorPolyMap.get(elevator.id)
+      if (!elevPoly) continue
+      const collides = floorWalls.some((wall) =>
+        wallCollidesWithPolygonInterior(wall, [elevPoly], 0.02),
+      )
+      if (collides) {
+        warnings.push({
+          code: 'elevator_wall_collision',
+          floorLabel: floorTitle,
+          message: `${floorTitle}: Elevator "${elevator.name ?? 'Elevator'}" collides with a wall on ${floorTag}.`,
+        })
+      }
+    }
+
+    // 8b. stair_access_blocked & elevator_door_blocked (0.6 m clearance checks)
+    const solidWalls: SolidWallSegment[] = floorWalls.flatMap((wall) => {
+      const wallDoors = (openingsByWall.get(wall.id) ?? []).filter(
+        (o): o is DoorNode => o.type === 'door',
+      )
+      return getSolidWallSubsegments(wall, wallDoors)
+    })
+
+    const buildObstacles = (excludeStairId?: string, excludeElevatorId?: string) => {
+      const obs: Array<{ label: string; polys: [number, number][][] }> = []
+      for (const lw of floorLightWells) {
+        obs.push({ label: `light well "${lw.name ?? 'Light Well'}"`, polys: [lw.polygon] })
+      }
+      for (const elev of floorElevators) {
+        if (elev.id === excludeElevatorId) continue
+        const poly = elevatorPolyMap.get(elev.id)
+        if (poly) obs.push({ label: `elevator "${elev.name ?? 'Elevator'}"`, polys: [poly] })
+      }
+      for (const s of floorStairs) {
+        if (s.id === excludeStairId) continue
+        const polys = stairPolysMap.get(s.id) ?? []
+        if (polys.length > 0) obs.push({ label: `stair "${s.name ?? 'Stair'}"`, polys })
+      }
+      for (const opening of floorStairOpenings) {
+        if (excludeStairId && opening.ownerId === excludeStairId) continue
+        const owner = opening.ownerId ? stairById.get(opening.ownerId) : undefined
+        const ownerPolys = owner ? (stairPolysMap.get(owner.id) ?? []) : []
+        const targetPolys = ownerPolys.length > 0 ? ownerPolys : [opening.polygon]
+        obs.push({
+          label: `stair opening for "${owner?.name ?? 'Stair'}"`,
+          polys: targetPolys,
+        })
+      }
+      return obs
+    }
+
+    for (const stair of floorStairs) {
+      const access = resolveStairEntryExit(stair, nodes)
+      if (!access) continue
+      const reason = checkAccessClearance({
+        origin: access.entry.point,
+        dir: access.entry.outwardVector,
+        clearance: ACCESS_CLEARANCE_M,
+        lateralHalfWidth: Math.min(0.22, stair.width * 0.25),
+        solidWalls,
+        lotBounds,
+        obstacles: buildObstacles(stair.id),
+        floorRooms,
+        requireRoomFloor: false,
+      })
+      if (reason) {
+        warnings.push({
+          code: 'stair_access_blocked',
+          floorLabel: floorTitle,
+          message: `${floorTitle}: Stair "${stair.name ?? 'Stair'}" entry (foot, facing ${access.entry.facing}) ${reason}.`,
+        })
+      }
+    }
+
+    for (const stair of arrivingStairs) {
+      const access = resolveStairEntryExit(stair, nodes)
+      if (!access) continue
+      const reason = checkAccessClearance({
+        origin: access.exit.point,
+        dir: access.exit.outwardVector,
+        clearance: ACCESS_CLEARANCE_M,
+        lateralHalfWidth: Math.min(0.22, stair.width * 0.25),
+        solidWalls,
+        lotBounds,
+        obstacles: buildObstacles(stair.id),
+        floorRooms,
+        requireRoomFloor: true,
+      })
+      if (reason) {
+        warnings.push({
+          code: 'stair_access_blocked',
+          floorLabel: floorTitle,
+          message: `${floorTitle}: Stair "${stair.name ?? 'Stair'}" exit (head, facing ${access.exit.facing}) ${reason}.`,
+        })
+      }
+    }
+
+    const isUpperOrRoofFloor = floor.level > 0 || isAiArchitectRoofFloor(floor)
+    for (const elevator of floorElevators) {
+      if ((elevator.disabledLevelIds ?? []).includes(floor.id)) continue
+      const doorFacing = rotationRadToDoorFacing(elevator.rotation ?? 0)
+      const [dx, dz] = rotateXZ(0, -1, elevator.rotation ?? 0)
+      const wallThickness = Math.max(
+        elevator.shaftWallThickness ?? DEFAULT_ELEVATOR_SHAFT_WALL_M,
+        0.04,
+      )
+      const clearD = Math.max(elevator.shaftDepth ?? elevator.depth, elevator.depth, 0.8)
+      const outerHalfD = clearD / 2 + wallThickness
+      const doorOrigin: [number, number] = [
+        elevator.position[0] + dx * outerHalfD,
+        elevator.position[2] + dz * outerHalfD,
+      ]
+      const doorHalfProbe = Math.min(0.22, (elevator.doorWidth ?? 0.95) * 0.25)
+      const reason = checkAccessClearance({
+        origin: doorOrigin,
+        dir: [dx, dz],
+        clearance: ACCESS_CLEARANCE_M,
+        lateralHalfWidth: doorHalfProbe,
+        solidWalls,
+        lotBounds,
+        obstacles: buildObstacles(undefined, elevator.id),
+        floorRooms,
+        requireRoomFloor: isUpperOrRoofFloor,
+      })
+      if (reason) {
+        warnings.push({
+          code: 'elevator_door_blocked',
+          floorLabel: floorTitle,
+          message: `${floorTitle}: Elevator "${elevator.name ?? 'Elevator'}" door (facing ${doorFacing}) ${reason}.`,
         })
       }
     }
@@ -755,6 +1171,18 @@ export function checkDesignGeometry(
             code: 'item_cross_floor_overlap',
             floorLabel: floorTitle,
             message: `${floorTitle}: Item "${itemName}" overlaps light well "${lw.name ?? 'Light Well'}".`,
+          })
+        }
+      }
+      for (const elev of floorElevators) {
+        const elevPoly = elevatorPolyMap.get(elev.id)
+        if (!elevPoly) continue
+        const overlap = polygonsOverlapArea([itemPoly], [elevPoly])
+        if (overlap > OVERLAP_MIN_AREA_M2) {
+          warnings.push({
+            code: 'item_cross_floor_overlap',
+            floorLabel: floorTitle,
+            message: `${floorTitle}: Item "${itemName}" overlaps elevator "${elev.name ?? 'Elevator'}".`,
           })
         }
       }

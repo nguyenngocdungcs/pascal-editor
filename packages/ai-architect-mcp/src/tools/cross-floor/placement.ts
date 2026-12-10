@@ -1,4 +1,9 @@
-import { cutFloorOpening, type NodeChange, removeFloorOpening } from '@pascal-app/core'
+import {
+  cutFloorOpening,
+  type NodeChange,
+  planOwnedFloorOpenings,
+  removeFloorOpening,
+} from '@pascal-app/core'
 import { createStair } from '@pascal-app/core/agent-operations'
 import { isAgentRefusal } from '@pascal-app/core/agent-tools'
 import {
@@ -7,6 +12,7 @@ import {
   generateId,
   type LevelNode,
   type StairNode,
+  StairSegmentNode,
 } from '@pascal-app/core/schema'
 import type { SceneOperations } from '@pascal-app/mcp'
 import { type ToolErrorResult, toolError } from '../../helpers/errors'
@@ -19,9 +25,69 @@ import {
   preValidateLightWellBss,
   resolveLightWellBssAndPlacement,
 } from './light-well-bss'
-import { preValidateStairBss, resolveStairBssAndPlacement } from './stair-bss'
+import { preValidateStairBss, resolveStairBssAndPlacement, type StairBssObject } from './stair-bss'
 
 export * from './anchor'
+
+export function applyUStairWellBridge(params: {
+  operations: SceneOperations
+  stairId: AnyNodeId
+  stairName: string
+  bss: StairBssObject
+  pascalTurn?: 'left' | 'right'
+}): void {
+  const { operations, stairId, stairName, bss, pascalTurn } = params
+  const stairNode = operations.getNode(stairId) as StairNode | null
+  if (!stairNode) return
+
+  if (bss.layout === 'u' && bss.well_width && bss.well_width > 0 && pascalTurn) {
+    const segments = stairNode.children
+      .map((id) => operations.getNode(id))
+      .filter((n): n is StairSegmentNode => n?.type === 'stair-segment')
+    if (segments.length === 4) {
+      const [flight1, landing1, landing2, flight2] = segments
+      const bridge = StairSegmentNode.parse({
+        parentId: stairNode.id,
+        segmentType: 'landing',
+        visible: true,
+        position: [0, 0, 0],
+        rotation: 0,
+        attachmentSide: pascalTurn,
+        width: bss.width,
+        length: bss.well_width,
+        height: 0,
+        stepCount: 0,
+        fillToFloor: landing1!.fillToFloor ?? stairNode.fillToFloor,
+        thickness: landing1!.thickness ?? stairNode.thickness,
+      })
+      operations.applyPatch([
+        { op: 'create', node: bridge, parentId: stairNode.id },
+        { op: 'update', id: landing2!.id, data: { attachmentSide: 'front' } },
+        {
+          op: 'update',
+          id: stairNode.id,
+          data: {
+            name: stairName,
+            children: [flight1!.id, landing1!.id, bridge.id, landing2!.id, flight2!.id],
+            metadata: { ...(stairNode.metadata ?? {}), bss },
+          },
+        },
+      ])
+      const openingPatches = planOwnedFloorOpenings(operations.getNodes(), {
+        ownerIds: new Set([stairNode.id]),
+      })
+      if (openingPatches.length > 0) {
+        operations.applyPatch(openingPatches as Patch[])
+      }
+      return
+    }
+  }
+
+  operations.updateNode(stairId, {
+    name: stairName,
+    metadata: { ...(stairNode.metadata ?? {}), bss },
+  })
+}
 
 type Patch = Parameters<SceneOperations['applyPatch']>[0][number]
 
@@ -158,10 +224,12 @@ export function relocateCrossFloorFromBss(params: {
       )
       const createdId = res.stairId as AnyNodeId | undefined
       if (createdId) {
-        const node = operations.getNode(createdId) as StairNode | null
-        operations.updateNode(createdId, {
-          name: snapshot.name,
-          metadata: { ...(node?.metadata ?? {}), bss: plan.bss },
+        applyUStairWellBridge({
+          operations,
+          stairId: createdId,
+          stairName: snapshot.name,
+          bss: plan.bss,
+          pascalTurn: plan.pascalTurn,
         })
       }
       return { ok: true, nodeId: createdId }

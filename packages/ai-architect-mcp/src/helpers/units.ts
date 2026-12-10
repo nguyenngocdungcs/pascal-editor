@@ -24,6 +24,9 @@ export const DEFAULT_EDGE_ALIGN_OFFSET_M = 0.2
 export const DEFAULT_STAIR_WIDTH_M = 0.9
 export const STAIR_MIN_WIDTH_M = 0.6
 export const LIGHT_WELL_MIN_SIZE_M = 0.6
+export const DEFAULT_ELEVATOR_SIZE_M = 1.5
+export const ELEVATOR_MIN_SIZE_M = 1.0
+export const DEFAULT_ELEVATOR_SHAFT_WALL_M = 0.09
 
 /**
  * Round a length in meters to the nearest 0.05 m multiple,

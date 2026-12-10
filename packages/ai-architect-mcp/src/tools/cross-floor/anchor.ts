@@ -1,6 +1,7 @@
-import { stairFootprintAABB } from '@pascal-app/core'
+import { resolveElevatorServiceLevels, rotateXZ, stairFootprintAABB } from '@pascal-app/core'
 import type {
   AnyNode,
+  ElevatorNode,
   FloorOpeningNode,
   LevelNode,
   StairNode,
@@ -9,7 +10,12 @@ import type {
 import type { SceneOperations } from '@pascal-app/mcp'
 import { type ToolErrorResult, toolError } from '../../helpers/errors'
 import { findClosestNames, normalizeName } from '../../helpers/names'
-import { formatNumber, ROOM_MAX_NAME_LENGTH, roundToGrid } from '../../helpers/units'
+import {
+  DEFAULT_ELEVATOR_SHAFT_WALL_M,
+  formatNumber,
+  ROOM_MAX_NAME_LENGTH,
+  roundToGrid,
+} from '../../helpers/units'
 import { getFloorLabel } from '../floors/helpers'
 import { isPlainObject, type LotBounds, polygonBounds, type Rect2D } from '../rooms/bss'
 import { getAllProjectRooms } from '../rooms/helpers'
@@ -85,13 +91,48 @@ export function getAllLightWells(operations: SceneOperations): FloorOpeningNode[
   )
 }
 
+export function getAllElevators(operations: SceneOperations): ElevatorNode[] {
+  return operations.findNodes({ type: 'elevator' }) as ElevatorNode[]
+}
+
 export type NamedProjectEntity = {
   id: string
-  kind: 'room' | 'stair' | 'light_well'
+  kind: 'room' | 'stair' | 'light_well' | 'elevator'
   name: string
   floorId: string | null
+  servedFloorIds?: readonly string[]
   bounds: Rect2D | null
-  node: ZoneNode | StairNode | FloorOpeningNode
+  node: ZoneNode | StairNode | FloorOpeningNode | ElevatorNode
+}
+
+export function formatEntityKindLabel(kind: NamedProjectEntity['kind']): string {
+  if (kind === 'light_well') return 'light well'
+  return kind
+}
+
+export function getElevatorOuterPolygon(elevator: ElevatorNode): [number, number][] {
+  const wallThickness = Math.max(elevator.shaftWallThickness ?? DEFAULT_ELEVATOR_SHAFT_WALL_M, 0.04)
+  const clearW = Math.max(elevator.shaftWidth ?? elevator.width, elevator.width, 0.8)
+  const clearD = Math.max(elevator.shaftDepth ?? elevator.depth, elevator.depth, 0.8)
+  const halfW = clearW / 2 + wallThickness
+  const halfD = clearD / 2 + wallThickness
+  const corners: Array<[number, number]> = [
+    [-halfW, -halfD],
+    [halfW, -halfD],
+    [halfW, halfD],
+    [-halfW, halfD],
+  ]
+  return corners.map(([lx, lz]) => {
+    const [rx, rz] = rotateXZ(lx, lz, elevator.rotation ?? 0)
+    return [
+      Number((elevator.position[0] + rx).toFixed(6)),
+      Number((elevator.position[2] + rz).toFixed(6)),
+    ]
+  })
+}
+
+export function getElevatorOuterBounds(elevator: ElevatorNode): Rect2D {
+  return polygonBounds(getElevatorOuterPolygon(elevator))
 }
 
 export function getStairBounds(
@@ -147,12 +188,27 @@ export function getAllNamedEntities(
     })
   }
 
+  for (const elevator of getAllElevators(operations)) {
+    if (elevator.id === excludeNodeId) continue
+    const serviceLevels = resolveElevatorServiceLevels(elevator, nodes as Record<string, AnyNode>)
+    const servedFloorIds = serviceLevels.map((l) => l.id)
+    entities.push({
+      id: elevator.id,
+      kind: 'elevator',
+      name: elevator.name ?? 'Elevator',
+      floorId: elevator.fromLevelId ?? servedFloorIds[0] ?? null,
+      servedFloorIds,
+      bounds: getElevatorOuterBounds(elevator),
+      node: elevator,
+    })
+  }
+
   return entities
 }
 
 export function validateCrossFloorName(
   rawName: string,
-  kindLabel: 'Stair' | 'Light well',
+  kindLabel: 'Stair' | 'Light well' | 'Elevator',
 ): { ok: true; name: string } | { ok: false; error: ToolErrorResult } {
   const trimmed = rawName.trim()
   if (trimmed.length < 1 || trimmed.length > ROOM_MAX_NAME_LENGTH) {
@@ -193,7 +249,7 @@ export function suggestDuplicateEntityName(
 
 export function generateDefaultEntityName(
   entities: readonly NamedProjectEntity[],
-  prefix: 'Stair' | 'Light Well',
+  prefix: 'Stair' | 'Light Well' | 'Elevator',
 ): string {
   const used = new Set(entities.map((e) => normalizeName(e.name)))
   let n = 1
@@ -272,7 +328,7 @@ export function validateCommonAnchorAndAlign(
           error: toolError(
             'invalid_placement',
             `"${key}" must be a non-empty name.`,
-            `Pass the name of an existing room, stair, or light well for "${key}".`,
+            `Pass the name of an existing room, stair, light well, or elevator for "${key}".`,
           ),
         }
       }
@@ -410,6 +466,13 @@ export function validateCommonAnchorAndAlign(
   return { ok: true }
 }
 
+function entityIsOnFloor(entity: NamedProjectEntity, floorId: string): boolean {
+  if (entity.servedFloorIds && entity.servedFloorIds.length > 0) {
+    return entity.servedFloorIds.includes(floorId)
+  }
+  return entity.floorId === floorId
+}
+
 function unknownAnchorRefError(
   refName: string,
   candidates: readonly NamedProjectEntity[],
@@ -422,8 +485,12 @@ function unknownAnchorRefError(
       ? `Use one of: ${closest.map((n) => `"${n}"`).join(', ')}.`
       : names.length > 0
         ? `Available targets: ${names.map((n) => `"${n}"`).join(', ')}.`
-        : (contextHint ?? 'Create the referenced room, stair, or light well first.')
-  return toolError('unknown_name', `No room, stair, or light well has the name "${refName}".`, fix)
+        : (contextHint ?? 'Create the referenced room, stair, light well, or elevator first.')
+  return toolError(
+    'unknown_name',
+    `No room, stair, light well, or elevator has the name "${refName}".`,
+    fix,
+  )
 }
 
 export type ResolvedCrossFloorAnchor = {
@@ -452,7 +519,7 @@ export function resolveCrossFloorAnchor(params: {
   allEntities: readonly NamedProjectEntity[]
 }): { ok: true; anchor: ResolvedCrossFloorAnchor } | { ok: false; error: ToolErrorResult } {
   const { bss, targetFloor, orderedFloors, allEntities } = params
-  const sameFloorEntities = allEntities.filter((e) => e.floorId === targetFloor.id)
+  const sameFloorEntities = allEntities.filter((e) => entityIsOnFloor(e, targetFloor.id))
 
   if (bss.in !== undefined) {
     const key = normalizeName(bss.in)
@@ -465,7 +532,7 @@ export function resolveCrossFloorAnchor(params: {
             ok: false,
             error: toolError(
               'invalid_placement',
-              `"in" must reference a room, not ${elsewhere.kind === 'stair' ? 'a stair' : 'a light well'} ("${elsewhere.name}").`,
+              `"in" must reference a room, not ${elsewhere.kind === 'elevator' ? 'an elevator' : `a ${formatEntityKindLabel(elsewhere.kind)}`} ("${elsewhere.name}").`,
               'Pass a room name on the target floor for "in", or use north_of/south_of/east_of/west_of.',
             ),
           }
@@ -495,7 +562,7 @@ export function resolveCrossFloorAnchor(params: {
         ok: false,
         error: toolError(
           'invalid_placement',
-          `"in" must reference a room, not ${match.kind === 'stair' ? 'a stair' : 'a light well'} ("${match.name}").`,
+          `"in" must reference a room, not ${match.kind === 'elevator' ? 'an elevator' : `a ${formatEntityKindLabel(match.kind)}`} ("${match.name}").`,
           'Use a room name for "in", or use north_of/south_of/east_of/west_of.',
         ),
       }
@@ -574,7 +641,7 @@ export function resolveCrossFloorAnchor(params: {
     }
   }
   const lowerFloor = orderedFloors[targetFloorIdx - 1]!
-  const lowerEntities = allEntities.filter((e) => e.floorId === lowerFloor.id)
+  const lowerEntities = allEntities.filter((e) => entityIsOnFloor(e, lowerFloor.id))
   const refName = bss.above!
   const refKey = normalizeName(refName)
   const below = lowerEntities.find((e) => normalizeName(e.name) === refKey)
@@ -860,10 +927,11 @@ export function syncRenamedEntityInCrossFloorBss(
   if (oldKey === normalizeName(newName)) return 0
 
   let updatedCount = 0
-  const nodesToCheck: Array<ZoneNode | StairNode | FloorOpeningNode> = [
+  const nodesToCheck: Array<ZoneNode | StairNode | FloorOpeningNode | ElevatorNode> = [
     ...(operations.findNodes({ type: 'zone' }) as ZoneNode[]),
     ...getAllStairs(operations),
     ...getAllLightWells(operations),
+    ...getAllElevators(operations),
   ]
 
   for (const node of nodesToCheck) {

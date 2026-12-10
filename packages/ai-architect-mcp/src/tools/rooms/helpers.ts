@@ -7,6 +7,7 @@ import {
   planWallMerge,
   polygonInteriorPoint,
   setRoomFloorConstruction,
+  syncAutoElevatorOpenings,
   type WallTopologyChanges,
 } from '@pascal-app/core'
 import {
@@ -897,6 +898,22 @@ export function syncLevelOpenSides(
 }
 
 /**
+ * Sync `holes` and `holeMetadata` on slabs and ceilings for all elevators in the project.
+ * Must be called inside a `runScopedHistoryStep` transaction.
+ */
+export function applyElevatorOpeningSync(operations: SceneOperations): void {
+  const updates = syncAutoElevatorOpenings(operations.getNodes() as Record<string, AnyNode>)
+  if (updates.length === 0) return
+  operations.applyPatch(
+    updates.map(({ id, data }) => ({
+      op: 'update' as const,
+      id,
+      data,
+    })),
+  )
+}
+
+/**
  * Apply the MCP default slab thickness (`0.15 m`) to a room's floor construction
  * via Pascal's `setRoomFloorConstruction` (or `zone.floor.thickness` for mezzanines).
  */
@@ -907,7 +924,10 @@ export function syncRoomSlabThickness(
   thickness: number = DEFAULT_SLAB_THICKNESS_M,
 ): void {
   const zone = operations.getNode(zoneId) as ZoneNode | null
-  if (!zone) return
+  if (!zone) {
+    applyElevatorOpeningSync(operations)
+    return
+  }
 
   if (zone.floor?.support === 'open') {
     if (zone.floor.thickness !== thickness) {
@@ -916,6 +936,7 @@ export function syncRoomSlabThickness(
       })
       operations.deriveStructure([levelId])
     }
+    applyElevatorOpeningSync(operations)
     return
   }
 
@@ -923,7 +944,10 @@ export function syncRoomSlabThickness(
     zoneId,
     patch: { thickness },
   })
-  if (plan.conflicts && plan.conflicts.length > 0) return
+  if (plan.conflicts && plan.conflicts.length > 0) {
+    applyElevatorOpeningSync(operations)
+    return
+  }
   const patches: Patch[] = plan.changes.map((c) =>
     c.op === 'create'
       ? {
@@ -939,6 +963,7 @@ export function syncRoomSlabThickness(
     operations.applyPatch(patches)
     operations.deriveStructure([levelId])
   }
+  applyElevatorOpeningSync(operations)
 }
 
 export function sortRoomsSpatial(rooms: readonly ZoneNode[]): ZoneNode[] {
