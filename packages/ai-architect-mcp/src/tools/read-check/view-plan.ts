@@ -28,7 +28,7 @@ import {
   getAllRoofs,
   getRoofCoveredFloor,
 } from '../exterior/helpers'
-import { reconcileRoofBss } from '../exterior/roof-bss'
+import { formatRoofOverhang, reconcileRoofBss } from '../exterior/roof-bss'
 import {
   type FloorTarget,
   getFloorDisplayName,
@@ -521,7 +521,7 @@ export async function handleViewPlan(
     })
     const pitchPart = reconciled.type === 'flat' ? '' : `, pitch ${reconciled.pitch} deg`
     roofLegendLines.push(
-      `- ${roof.name ?? 'Roof'}: ${reconciled.type} (${reconciled.system})${pitchPart}, overhang ${formatNumber(reconciled.overhang)} m, ${reconciled.scopeSummary}`,
+      `- ${roof.name ?? 'Roof'}: ${reconciled.type} (${reconciled.system})${pitchPart}, overhang ${formatRoofOverhang(reconciled.overhang)}, ${reconciled.scopeSummary}`,
     )
   }
 

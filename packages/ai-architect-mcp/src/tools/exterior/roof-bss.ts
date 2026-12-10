@@ -59,6 +59,57 @@ export function isGlazedSupportedRoofType(type: AiRoofType): boolean {
   return type === 'gable' || type === 'shed' || type === 'barrel'
 }
 
+export type RoofOverhangSides = {
+  north: number
+  south: number
+  east: number
+  west: number
+}
+export type RoofOverhang = number | RoofOverhangSides
+
+export function defaultOverhangForType(roofType: AiRoofType): number {
+  return roofType === 'flat' ? 0.3 : 0.6
+}
+
+export function resolveOverhangSides(
+  overhang: RoofOverhang | undefined,
+  roofType: AiRoofType,
+): RoofOverhangSides {
+  if (typeof overhang === 'number') {
+    return { north: overhang, south: overhang, east: overhang, west: overhang }
+  }
+  if (overhang !== undefined) {
+    return {
+      north: overhang.north,
+      south: overhang.south,
+      east: overhang.east,
+      west: overhang.west,
+    }
+  }
+  const def = defaultOverhangForType(roofType)
+  return { north: def, south: def, east: def, west: def }
+}
+
+export function isUniformOverhang(sides: RoofOverhangSides): boolean {
+  return sides.north === sides.south && sides.south === sides.east && sides.east === sides.west
+}
+
+export function formatRoofOverhang(overhang: RoofOverhang): string {
+  if (typeof overhang === 'number') {
+    return `${formatNumber(overhang)} m`
+  }
+  return `N ${formatNumber(overhang.north)} / S ${formatNumber(overhang.south)} / E ${formatNumber(overhang.east)} / W ${formatNumber(overhang.west)} m`
+}
+
+export function expandRectByOverhang(rect: Rect2D, sides: RoofOverhangSides): Rect2D {
+  return {
+    minX: Number((rect.minX - sides.west).toFixed(4)),
+    maxX: Number((rect.maxX + sides.east).toFixed(4)),
+    minZ: Number((rect.minZ - sides.north).toFixed(4)),
+    maxZ: Number((rect.maxZ + sides.south).toFixed(4)),
+  }
+}
+
 export type RoofBssObject = {
   cover?: 'floor'
   over?: string
@@ -73,7 +124,7 @@ export type RoofBssObject = {
   align?: RoofAlign
   gap?: number
   pitch?: number
-  overhang?: number
+  overhang?: RoofOverhang
   ridge?: RoofRidge
   wall_height?: number
 }
@@ -119,10 +170,20 @@ export const RoofBssInputSchema = z
       .optional()
       .describe('Roof pitch angle in degrees (0..60). Defaults to 0 (flat) or 30 (sloped).'),
     overhang: z
-      .number()
+      .union([
+        z.number(),
+        z
+          .object({
+            north: z.number().optional(),
+            south: z.number().optional(),
+            east: z.number().optional(),
+            west: z.number().optional(),
+          })
+          .passthrough(),
+      ])
       .optional()
       .describe(
-        'Plan overhang in meters (0..2.0, rounded to 0.05). Defaults to 0.3 (flat) or 0.6 (sloped).',
+        'Plan overhang in meters (0..2.0, rounded to 0.05): a single number for all 4 sides, or { north?, south?, east?, west? } (omitted sides default to 0). Defaults to 0.3 (flat) or 0.6 (sloped).',
       ),
     ridge: z
       .enum(ROOF_RIDGES)
@@ -533,26 +594,83 @@ export function validateAndNormalizeRoofBss(
     defaultsUsed.push(`pitch = ${pitch} deg`)
   }
 
-  let overhang: number
+  let overhang: RoofOverhang
   if (normalized.overhang !== undefined) {
-    if (
-      typeof normalized.overhang !== 'number' ||
-      !Number.isFinite(normalized.overhang) ||
-      normalized.overhang < ROOF_MIN_OVERHANG_M ||
-      normalized.overhang > ROOF_MAX_OVERHANG_M
-    ) {
+    if (typeof normalized.overhang === 'number') {
+      if (
+        !Number.isFinite(normalized.overhang) ||
+        normalized.overhang < ROOF_MIN_OVERHANG_M ||
+        normalized.overhang > ROOF_MAX_OVERHANG_M
+      ) {
+        return {
+          ok: false,
+          error: toolError(
+            'invalid_parameter',
+            `Overhang (${String(normalized.overhang)} m) is out of range.`,
+            `Pass overhang between ${formatNumber(ROOF_MIN_OVERHANG_M)} and ${formatNumber(ROOF_MAX_OVERHANG_M)} m.`,
+          ),
+        }
+      }
+      overhang = roundToGrid(normalized.overhang)
+    } else if (isPlainObject(normalized.overhang)) {
+      const sideKeys = ['north', 'south', 'east', 'west'] as const
+      const validSideSet = new Set<string>(sideKeys)
+      const entries = Object.entries(normalized.overhang).filter(([, v]) => v !== undefined)
+      if (entries.length === 0) {
+        return {
+          ok: false,
+          error: toolError(
+            'invalid_parameter',
+            'Overhang object must specify at least one side (north, south, east, west).',
+            'Pass a number (e.g. 0.3) or an object with compass sides (e.g. {"north":0.5,"south":0.5}).',
+          ),
+        }
+      }
+      const parsedSides: RoofOverhangSides = { north: 0, south: 0, east: 0, west: 0 }
+      for (const [k, v] of entries) {
+        if (FORBIDDEN_DIRECTION_RE.test(k)) {
+          return { ok: false, error: invalidDirectionError(k) }
+        }
+        if (!validSideSet.has(k)) {
+          return {
+            ok: false,
+            error: toolError(
+              'invalid_parameter',
+              `Unknown overhang side "${k}".`,
+              'Use only compass sides: north, south, east, west.',
+            ),
+          }
+        }
+        if (
+          typeof v !== 'number' ||
+          !Number.isFinite(v) ||
+          v < ROOF_MIN_OVERHANG_M ||
+          v > ROOF_MAX_OVERHANG_M
+        ) {
+          return {
+            ok: false,
+            error: toolError(
+              'invalid_parameter',
+              `Overhang.${k} (${String(v)} m) is out of range.`,
+              `Pass overhang.${k} between ${formatNumber(ROOF_MIN_OVERHANG_M)} and ${formatNumber(ROOF_MAX_OVERHANG_M)} m.`,
+            ),
+          }
+        }
+        parsedSides[k as keyof RoofOverhangSides] = roundToGrid(v)
+      }
+      overhang = isUniformOverhang(parsedSides) ? parsedSides.north : parsedSides
+    } else {
       return {
         ok: false,
         error: toolError(
           'invalid_parameter',
-          `Overhang (${String(normalized.overhang)} m) is out of range.`,
-          `Pass overhang between ${formatNumber(ROOF_MIN_OVERHANG_M)} and ${formatNumber(ROOF_MAX_OVERHANG_M)} m.`,
+          `Invalid overhang (${String(normalized.overhang)}).`,
+          'Pass overhang as a number (0..2.0 m) or an object { north?, south?, east?, west? }.',
         ),
       }
     }
-    overhang = roundToGrid(normalized.overhang)
   } else {
-    overhang = roofType === 'flat' ? 0.3 : 0.6
+    overhang = defaultOverhangForType(roofType)
     defaultsUsed.push(`overhang = ${formatNumber(overhang)} m`)
   }
 
@@ -752,15 +870,13 @@ export function computeFloorFootprintBounds(
     hasAny = true
   }
 
-  if (!hasAny) {
-    for (const wall of walls) {
-      const halfT = (wall.thickness ?? 0.1) / 2
-      minX = Math.min(minX, Math.min(wall.start[0], wall.end[0]) - halfT)
-      maxX = Math.max(maxX, Math.max(wall.start[0], wall.end[0]) + halfT)
-      minZ = Math.min(minZ, Math.min(wall.start[1], wall.end[1]) - halfT)
-      maxZ = Math.max(maxZ, Math.max(wall.start[1], wall.end[1]) + halfT)
-      hasAny = true
-    }
+  for (const wall of walls) {
+    const halfT = (wall.thickness ?? 0.1) / 2
+    minX = Math.min(minX, Math.min(wall.start[0], wall.end[0]) - halfT)
+    maxX = Math.max(maxX, Math.max(wall.start[0], wall.end[0]) + halfT)
+    minZ = Math.min(minZ, Math.min(wall.start[1], wall.end[1]) - halfT)
+    maxZ = Math.max(maxZ, Math.max(wall.start[1], wall.end[1]) + halfT)
+    hasAny = true
   }
 
   if (!hasAny) return null
@@ -816,12 +932,17 @@ export function resolveRoofBssRect(params: {
       }
     }
     let rect = bounds
-    if ((bss.overhang ?? 0) === 0) {
+    const oh = bss.overhang
+    const zeroWest = oh === 0 || (typeof oh === 'object' && oh.west === 0)
+    const zeroEast = oh === 0 || (typeof oh === 'object' && oh.east === 0)
+    const zeroNorth = oh === 0 || (typeof oh === 'object' && oh.north === 0)
+    const zeroSouth = oh === 0 || (typeof oh === 'object' && oh.south === 0)
+    if (zeroWest || zeroEast || zeroNorth || zeroSouth) {
       const clamped: Rect2D = {
-        minX: Math.max(bounds.minX, lotBounds.minX),
-        maxX: Math.min(bounds.maxX, lotBounds.maxX),
-        minZ: Math.max(bounds.minZ, lotBounds.minZ),
-        maxZ: Math.min(bounds.maxZ, lotBounds.maxZ),
+        minX: zeroWest ? Math.max(bounds.minX, lotBounds.minX) : bounds.minX,
+        maxX: zeroEast ? Math.min(bounds.maxX, lotBounds.maxX) : bounds.maxX,
+        minZ: zeroNorth ? Math.max(bounds.minZ, lotBounds.minZ) : bounds.minZ,
+        maxZ: zeroSouth ? Math.min(bounds.maxZ, lotBounds.maxZ) : bounds.maxZ,
       }
       if (clamped.maxX > clamped.minX && clamped.maxZ > clamped.minZ) {
         rect = clamped
@@ -984,7 +1105,7 @@ export type ReconciledRoof = {
   type: AiRoofType
   system: AiRoofSystem
   pitch: number
-  overhang: number
+  overhang: RoofOverhang
   ridge?: RoofRidge
   wallHeight: number
   width: number
@@ -1051,28 +1172,34 @@ export function reconcileRoofBss(params: {
         orderedFloors,
         lotBounds,
       })
-      if (
-        resolved.ok &&
-        (validated.value.bss.cover === 'floor' || rectsMatch(actualRect, resolved.rect, 0.15))
-      ) {
-        const reconciledBss: RoofBssObject = {
-          ...resolved.bss,
-          pitch,
-          overhang: planOverhang,
-          ...(ridge ? { ridge } : {}),
-          ...(wallHeight > 0 ? { wall_height: wallHeight } : {}),
-        }
-        return {
-          type,
-          system,
-          pitch,
-          overhang: planOverhang,
-          ...(ridge ? { ridge } : {}),
-          wallHeight,
-          width: actualW,
-          depth: actualD,
-          bss: reconciledBss,
-          scopeSummary: resolved.scopeSummary,
+      if (resolved.ok) {
+        const storedOverhang = validated.value.bss.overhang
+        const isPerSide = typeof storedOverhang === 'object' && storedOverhang !== null
+        const expectedRect =
+          isPerSide && type === 'flat'
+            ? expandRectByOverhang(resolved.rect, storedOverhang)
+            : resolved.rect
+        if (validated.value.bss.cover === 'floor' || rectsMatch(actualRect, expectedRect, 0.15)) {
+          const reconciledOverhang: RoofOverhang = isPerSide ? storedOverhang : planOverhang
+          const reconciledBss: RoofBssObject = {
+            ...resolved.bss,
+            pitch,
+            overhang: reconciledOverhang,
+            ...(ridge ? { ridge } : {}),
+            ...(wallHeight > 0 ? { wall_height: wallHeight } : {}),
+          }
+          return {
+            type,
+            system,
+            pitch,
+            overhang: reconciledOverhang,
+            ...(ridge ? { ridge } : {}),
+            wallHeight,
+            width: actualW,
+            depth: actualD,
+            bss: reconciledBss,
+            scopeSummary: resolved.scopeSummary,
+          }
         }
       }
     }

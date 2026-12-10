@@ -35,6 +35,7 @@ import { handleCreateLightWell, handleCreateStair, handleUpdateLightWell } from 
 import { handleAddFloor, handleListFloors, handleRemoveFloor } from '../floors'
 import { handleCreateOpening } from '../openings'
 import { handleCreateProject } from '../project-lot'
+import { checkDesignGeometry } from '../read-check/geometry-check'
 import { handleCreateRoom, handleUpdateRoom } from '../rooms'
 import {
   handleCreateFence,
@@ -421,6 +422,70 @@ describe('Exterior & Style MCP tools (Group 7)', () => {
       expect(parseError(await handleCreateRoof(operations, { name: 'Living Room' })).code).toBe(
         'duplicate_name',
       )
+
+      // Per-side overhang validation
+      expect(parseError(await handleCreateRoof(operations, { bss: { overhang: {} } })).code).toBe(
+        'invalid_parameter',
+      )
+      expect(
+        parseError(await handleCreateRoof(operations, { bss: { overhang: { left: 0.5 } } })).code,
+      ).toBe('invalid_direction')
+      expect(
+        parseError(await handleCreateRoof(operations, { bss: { overhang: { north: 2.5 } } })).code,
+      ).toBe('invalid_parameter')
+    })
+
+    it('supports per-side overhang for flat and sloped townhouse roofs with 0 east/west warnings', async () => {
+      await handleCreateProject(operations, { name: 'Townhouse', lot: { width: 5, depth: 20 } })
+      await handleCreateRoom(operations, {
+        name: 'Main Hall',
+        bss: { width: 'full', depth: 12, from: 'lot south edge', gap: 4 },
+      })
+
+      // Flat roof: overhang north/south 0.5m, east/west omitted (defaults to 0)
+      const flatText = getText(
+        await handleCreateRoof(operations, {
+          name: 'Flat Townhouse Roof',
+          type: 'flat',
+          bss: { cover: 'floor', overhang: { north: 0.5, south: 0.5 } },
+        }),
+      )
+      assertNoInternalTerminology(flatText)
+      expect(flatText).toContain('overhang N 0.5 / S 0.5 / E 0.0 / W 0.0 m')
+      expect(flatText).toContain('"overhang":{"north":0.5,"south":0.5,"east":0,"west":0}')
+
+      // Zero roof_outside_lot warnings (east/west flush inside lot, north/south have 4m yard)
+      const warnings = checkDesignGeometry(operations).filter((w) => w.code === 'roof_outside_lot')
+      expect(warnings).toHaveLength(0)
+
+      // list_roofs reconciles and preserves per-side overhang
+      const listText = getText(await handleListRoofs(operations))
+      expect(listText).toContain('overhang N 0.5 / S 0.5 / E 0.0 / W 0.0 m')
+      expect(listText).toContain('"overhang":{"north":0.5,"south":0.5,"east":0,"west":0}')
+
+      // Gable roof with east/west = 0, north = 0.6, south = 0 (single-facade townhouse)
+      const gableText = getText(
+        await handleUpdateRoof(operations, {
+          name: 'Flat Townhouse Roof',
+          type: 'gable',
+          bss: { cover: 'floor', pitch: 30, overhang: { north: 0.6 }, ridge: 'east-west' },
+        }),
+      )
+      expect(gableText).toContain('overhang N 0.6 / S 0.0 / E 0.0 / W 0.0 m')
+      const gableWarnings = checkDesignGeometry(operations).filter(
+        (w) => w.code === 'roof_outside_lot',
+      )
+      expect(gableWarnings).toHaveLength(0)
+
+      // Uniform object collapses to single number
+      const uniformText = getText(
+        await handleUpdateRoof(operations, {
+          name: 'Flat Townhouse Roof',
+          type: 'flat',
+          bss: { cover: 'floor', overhang: { north: 0, south: 0, east: 0, west: 0 } },
+        }),
+      )
+      expect(uniformText).toContain('"overhang":0')
     })
   })
 

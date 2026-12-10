@@ -11,6 +11,7 @@ import {
   LevelNode,
   RoofNode,
   RoofSegmentNode,
+  roofTypeHasRakes,
 } from '@pascal-app/core/schema'
 import type { SceneOperations } from '@pascal-app/mcp'
 import { z } from 'zod'
@@ -43,8 +44,12 @@ import {
 import {
   type AiRoofSystem,
   type AiRoofType,
+  defaultOverhangForType,
+  expandRectByOverhang,
+  formatRoofOverhang,
   isGlazedSupportedRoofType,
   isRidgeRoofType,
+  isUniformOverhang,
   ROOF_MIN_SIZE_M,
   ROOF_SYSTEMS,
   ROOF_TYPES,
@@ -52,6 +57,7 @@ import {
   type RoofBssObject,
   type RoofRidge,
   reconcileRoofBss,
+  resolveOverhangSides,
   resolveRoofBssRect,
   validateAndNormalizeRoofBss,
 } from './roof-bss'
@@ -328,10 +334,15 @@ function buildManualRoofOnHostLevel(params: {
     }
   }
 
-  const worldW = Number((rect.maxX - rect.minX).toFixed(4))
-  const worldD = Number((rect.maxZ - rect.minZ).toFixed(4))
-  const centerX = Number(((rect.minX + rect.maxX) / 2).toFixed(4))
-  const centerZ = Number(((rect.minZ + rect.maxZ) / 2).toFixed(4))
+  const sides = resolveOverhangSides(bss.overhang, type)
+  const uniformOverhang = isUniformOverhang(sides)
+  const effectiveRect =
+    type === 'flat' && !uniformOverhang ? expandRectByOverhang(rect, sides) : rect
+
+  const worldW = Number((effectiveRect.maxX - effectiveRect.minX).toFixed(4))
+  const worldD = Number((effectiveRect.maxZ - effectiveRect.minZ).toFixed(4))
+  const centerX = Number(((effectiveRect.minX + effectiveRect.maxX) / 2).toFixed(4))
+  const centerZ = Number(((effectiveRect.minZ + effectiveRect.maxZ) / 2).toFixed(4))
 
   const ridge: RoofRidge = bss.ridge ?? 'east-west'
   const rotate90 = isRidgeRoofType(type) && ridge === 'north-south'
@@ -340,10 +351,50 @@ function buildManualRoofOnHostLevel(params: {
   const roofRotation = rotate90 ? Math.PI / 2 : 0
 
   const pitch = bss.pitch ?? (type === 'flat' ? 0 : 30)
-  const planOverhang = bss.overhang ?? (type === 'flat' ? 0.3 : 0.6)
   const wallHeight = bss.wall_height ?? 0
 
-  const zeroCoverOverhang = bss.cover === 'floor' && (bss.overhang ?? 0) === 0
+  const zeroCoverOverhang = bss.cover === 'floor' && uniformOverhang && sides.north === 0
+  let planOverhang = uniformOverhang ? sides.north : 0
+  let gableOverhang: number | undefined
+  let trimPatch: Partial<RoofSegmentNode['trim']> | undefined
+  let forceZeroWallThickness = zeroCoverOverhang
+
+  if (!uniformOverhang) {
+    if (type === 'flat') {
+      // Flat roof expands the segment rect directly so each side has exact overhang.
+      planOverhang = 0
+      forceZeroWallThickness = true
+    } else {
+      // Map world sides to segment-local sides (left=-X, right=+X, back=-Z, front=+Z).
+      const localLeft = rotate90 ? sides.south : sides.west
+      const localRight = rotate90 ? sides.north : sides.east
+      const localBack = rotate90 ? sides.west : sides.north
+      const localFront = rotate90 ? sides.east : sides.south
+      const hasZero = localLeft === 0 || localRight === 0 || localBack === 0 || localFront === 0
+      if (hasZero) forceZeroWallThickness = true
+
+      // shortcut: sloped RoofSegmentNode has one eave overhang and one gableOverhang; opposite non-zero sides on the same axis use the larger value.
+      if (roofTypeHasRakes(type)) {
+        planOverhang = Math.max(localBack, localFront)
+        gableOverhang = Math.max(localLeft, localRight)
+        const trim: Partial<RoofSegmentNode['trim']> = {}
+        if (localLeft === 0 && gableOverhang > 0) trim.left = 0.001
+        if (localRight === 0 && gableOverhang > 0) trim.right = 0.001
+        if (localBack === 0 && planOverhang > 0) trim.back = 0.001
+        if (localFront === 0 && planOverhang > 0) trim.front = 0.001
+        if (Object.keys(trim).length > 0) trimPatch = trim
+      } else {
+        planOverhang = Math.max(localLeft, localRight, localBack, localFront)
+        const trim: Partial<RoofSegmentNode['trim']> = {}
+        if (localLeft === 0 && planOverhang > 0) trim.left = 0.001
+        if (localRight === 0 && planOverhang > 0) trim.right = 0.001
+        if (localBack === 0 && planOverhang > 0) trim.back = 0.001
+        if (localFront === 0 && planOverhang > 0) trim.front = 0.001
+        if (Object.keys(trim).length > 0) trimPatch = trim
+      }
+    }
+  }
+
   const baseSegment = RoofSegmentNode.parse({
     roofType: type,
     roofSystem: system,
@@ -351,8 +402,10 @@ function buildManualRoofOnHostLevel(params: {
     depth: segDepth,
     pitch,
     overhang: planOverhang,
+    ...(gableOverhang !== undefined ? { gableOverhang } : {}),
+    ...(trimPatch ? { trim: trimPatch } : {}),
     wallHeight,
-    ...(zeroCoverOverhang ? { wallThickness: 0 } : {}),
+    ...(forceZeroWallThickness ? { wallThickness: 0 } : {}),
     position: [0, 0, 0],
     ...(preserved?.fasciaFields ?? {}),
     ...(system === 'glazed' && preserved?.glazedSlots ? { slots: preserved.glazedSlots } : {}),
@@ -429,7 +482,8 @@ function applyCreateRoofCore(params: {
 }): { roofId: AnyNodeId } {
   const { operations, roofName, targetFloor, lotBounds, type, system, bss, preserved } = params
   const pitch = bss.pitch ?? (type === 'flat' ? 0 : 30)
-  const planOverhang = bss.overhang ?? (type === 'flat' ? 0.3 : 0.6)
+  const planOverhang =
+    typeof bss.overhang === 'number' ? bss.overhang : defaultOverhangForType(type)
   const wallHeight = bss.wall_height ?? 0
 
   const outcome = applyAgentOp(
@@ -572,8 +626,12 @@ export async function handleCreateRoof(
     (r) => getRoofCoveredFloor(r, operations, orderedFloors)?.id === targetFloor.id,
   )
   const isTopVisibleFloor = targetFloor.id === topFloor.id
+  const isPerSideOverhang = typeof finalBss.overhang === 'object' && finalBss.overhang !== null
   const useCoreCreateRoof =
-    bssCheck.value.scopeKind === 'cover' && isTopVisibleFloor && existingRoofsOnFloor.length === 0
+    bssCheck.value.scopeKind === 'cover' &&
+    isTopVisibleFloor &&
+    existingRoofsOnFloor.length === 0 &&
+    !isPerSideOverhang
 
   const beforeWarnings = checkDesignGeometry(operations)
   const previousGraph = operations.exportSceneGraph()
@@ -623,10 +681,10 @@ export async function handleCreateRoof(
   const newWarningsCount = countNewWarnings(beforeWarnings, afterWarnings)
   const floorDesc = `over ${getFloorLabel(targetFloor)}`
   const pitchVal = finalBss.pitch ?? 0
-  const overhangVal = finalBss.overhang ?? 0.3
+  const overhangVal = finalBss.overhang ?? defaultOverhangForType(type)
 
   const lines = [
-    `Created roof "${roofName}" (${type}, ${system}) ${floorDesc}: pitch ${pitchVal} deg, overhang ${formatNumber(overhangVal)} m, ${resolved.scopeSummary}.`,
+    `Created roof "${roofName}" (${type}, ${system}) ${floorDesc}: pitch ${pitchVal} deg, overhang ${formatRoofOverhang(overhangVal)}, ${resolved.scopeSummary}.`,
     `BSS: ${JSON.stringify(finalBss)}`,
   ]
   if (defaultsUsed.length > 0) {
@@ -776,8 +834,12 @@ export async function handleUpdateRoof(
           getRoofCoveredFloor(r, operations, orderedFloors)?.id === coveredFloor.id,
       )
       const isTopVisibleFloor = coveredFloor.id === orderedFloors.at(-1)?.id
+      const isPerSideOverhang = typeof finalBss.overhang === 'object' && finalBss.overhang !== null
       const useCoreCreateRoof =
-        bssCheck.value.scopeKind === 'cover' && isTopVisibleFloor && otherRoofsOnFloor.length === 0
+        bssCheck.value.scopeKind === 'cover' &&
+        isTopVisibleFloor &&
+        otherRoofsOnFloor.length === 0 &&
+        !isPerSideOverhang
 
       operations.deleteNode(existing.id, true)
 
@@ -831,7 +893,7 @@ export async function handleUpdateRoof(
 
   return toolSuccess(
     [
-      `Updated roof ${nameChangePart} (${nextType}, ${nextSystem}) over ${getFloorLabel(coveredFloor)}: pitch ${finalBss.pitch ?? 0} deg, overhang ${formatNumber(finalBss.overhang ?? 0.3)} m, ${resolved.scopeSummary}.`,
+      `Updated roof ${nameChangePart} (${nextType}, ${nextSystem}) over ${getFloorLabel(coveredFloor)}: pitch ${finalBss.pitch ?? 0} deg, overhang ${formatRoofOverhang(finalBss.overhang ?? defaultOverhangForType(nextType))}, ${resolved.scopeSummary}.`,
       `BSS: ${JSON.stringify(finalBss)}`,
       formatWarningsLine(newWarningsCount),
     ].join('\n'),
@@ -916,7 +978,7 @@ export async function handleListRoofs(
     })
     const pitchPart = reconciled.type === 'flat' ? '' : `, pitch ${reconciled.pitch} deg`
     lines.push(
-      `- "${roof.name}" (${reconciled.type}, ${reconciled.system}) over ${floorLabel}: ${formatNumber(roundToGrid(reconciled.width))} x ${formatNumber(roundToGrid(reconciled.depth))} m${pitchPart}, overhang ${formatNumber(reconciled.overhang)} m, ${reconciled.scopeSummary}`,
+      `- "${roof.name}" (${reconciled.type}, ${reconciled.system}) over ${floorLabel}: ${formatNumber(roundToGrid(reconciled.width))} x ${formatNumber(roundToGrid(reconciled.depth))} m${pitchPart}, overhang ${formatRoofOverhang(reconciled.overhang)}, ${reconciled.scopeSummary}`,
     )
     lines.push(`  bss: ${JSON.stringify(reconciled.bss)}`)
   }
