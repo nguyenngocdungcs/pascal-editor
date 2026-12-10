@@ -40,10 +40,14 @@ export function applyUStairWellBridge(params: {
   const stairNode = operations.getNode(stairId) as StairNode | null
   if (!stairNode) return
 
+  // Multi-floor stairs use open-underside waist slabs (fillToFloor: false) so upper flights
+  // never crush lower flights; standalone steps (to_floor: "none") stay solid to the floor.
+  const fillToFloor = bss.to_floor === 'none'
+  const segments = stairNode.children
+    .map((id) => operations.getNode(id))
+    .filter((n): n is StairSegmentNode => n?.type === 'stair-segment')
+
   if (bss.layout === 'u' && bss.well_width && bss.well_width > 0 && pascalTurn) {
-    const segments = stairNode.children
-      .map((id) => operations.getNode(id))
-      .filter((n): n is StairSegmentNode => n?.type === 'stair-segment')
     if (segments.length === 4) {
       const [flight1, landing1, landing2, flight2] = segments
       const bridge = StairSegmentNode.parse({
@@ -57,17 +61,22 @@ export function applyUStairWellBridge(params: {
         length: bss.well_width,
         height: 0,
         stepCount: 0,
-        fillToFloor: landing1!.fillToFloor ?? stairNode.fillToFloor,
+        fillToFloor,
         thickness: landing1!.thickness ?? stairNode.thickness,
       })
       operations.applyPatch([
         { op: 'create', node: bridge, parentId: stairNode.id },
-        { op: 'update', id: landing2!.id, data: { attachmentSide: 'front' } },
+        { op: 'update', id: flight1!.id, data: { fillToFloor } },
+        { op: 'update', id: landing1!.id, data: { fillToFloor } },
+        { op: 'update', id: landing2!.id, data: { attachmentSide: 'front', fillToFloor } },
+        { op: 'update', id: flight2!.id, data: { fillToFloor } },
         {
           op: 'update',
           id: stairNode.id,
           data: {
             name: stairName,
+            fillToFloor,
+            railingPath: 'continuous',
             children: [flight1!.id, landing1!.id, bridge.id, landing2!.id, flight2!.id],
             metadata: { ...(stairNode.metadata ?? {}), bss },
           },
@@ -83,10 +92,23 @@ export function applyUStairWellBridge(params: {
     }
   }
 
-  operations.updateNode(stairId, {
-    name: stairName,
-    metadata: { ...(stairNode.metadata ?? {}), bss },
-  })
+  operations.applyPatch([
+    ...segments.map((seg) => ({
+      op: 'update' as const,
+      id: seg.id,
+      data: { fillToFloor },
+    })),
+    {
+      op: 'update',
+      id: stairNode.id,
+      data: {
+        name: stairName,
+        fillToFloor,
+        railingPath: 'continuous',
+        metadata: { ...(stairNode.metadata ?? {}), bss },
+      },
+    },
+  ])
 }
 
 type Patch = Parameters<SceneOperations['applyPatch']>[0][number]
