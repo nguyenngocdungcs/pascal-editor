@@ -533,13 +533,26 @@ describe('Furniture & Items MCP tools (Group 6)', () => {
         ).code,
       ).toBe('invalid_parameter')
 
-      // against format must end with "wall"
+      // against accepts "<room> / <side>" without trailing "wall" and normalizes to "<room> / <side> wall"
+      const shortAgainst = getText(
+        await handleCreateItem(operations, {
+          asset: 'air-conditioning',
+          floor: 0,
+          bss: { against: 'Living Room / west' },
+        }),
+      )
+      expect(shortAgainst).toContain('against Living Room / west wall, elevation 2.2 m.')
+      expect(shortAgainst).toContain(
+        'BSS: {"against":"Living Room / west wall","align":"center","elevation":2.2}',
+      )
+
+      // invalid against format (neither "<room> / <side>" nor "<room> / <side> wall")
       expect(
         parseError(
           await handleCreateItem(operations, {
             asset: 'air-conditioning',
             floor: 0,
-            bss: { against: 'Living Room / north' },
+            bss: { against: 'Living Room / north side' },
           }),
         ).code,
       ).toBe('invalid_placement')

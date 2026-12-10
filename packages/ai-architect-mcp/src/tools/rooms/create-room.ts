@@ -88,6 +88,7 @@ export async function handleCreateRoom(
     targetFloor,
     orderedFloors,
     allRooms,
+    roomName,
   })
   if (!resolvedPlacement.ok) return resolvedPlacement.error
   const { rect, width, depth, area, appliedAlign, appliedGap } = resolvedPlacement.resolved

@@ -1096,6 +1096,33 @@ describe('Read & Check MCP tools (Group 8 v1)', () => {
       expect(plan).toContain('R1')
       expect(plan).toContain('R2')
     })
+
+    it('does not report room_overlap for 2-level nested rooms (ancestor-descendant via bss.in)', async () => {
+      await handleCreateProject(operations, {
+        name: 'Multi-Level Nest Check',
+        lot: { width: 5, depth: 20 },
+      })
+      await handleAddFloor(operations, {})
+      await handleCreateRoom(operations, {
+        name: 'Floor 1 Hall',
+        floor: 1,
+        bss: { width: 'full', depth: 11.0, from: 'lot south edge', gap: 2.0 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Master Bedroom',
+        floor: 1,
+        bss: { in: 'Floor 1 Hall', width: 'full', depth: 5.0, align: 'south' },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Master WC',
+        floor: 1,
+        bss: { in: 'Master Bedroom', width: 1.6, depth: 2.2, align: 'north-east' },
+      })
+
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+    })
   })
 
   describe('MCP protocol integration', () => {

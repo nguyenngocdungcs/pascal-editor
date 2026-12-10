@@ -248,6 +248,35 @@ describe('Exterior & Style MCP tools (Group 7)', () => {
       expect(operations.getNode(pascalRoofContainer!.id)).toBeNull()
     })
 
+    it('creates cover: "floor" with overhang: 0 clamped inside lotBounds with 0 roof_outside_lot warnings', async () => {
+      await handleCreateProject(operations, {
+        name: 'Zero Overhang Roof',
+        lot: { width: 5, depth: 20 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Full Hall',
+        bss: { width: 'full', depth: 'full', from: 'lot south edge' },
+      })
+
+      const flatText = getText(
+        await handleCreateRoof(operations, {
+          name: 'Flat Roof',
+          type: 'flat',
+          bss: { cover: 'floor', overhang: 0 },
+        }),
+      )
+      expect(flatText).toContain('0 new warnings.')
+
+      const gableUpdated = getText(
+        await handleUpdateRoof(operations, {
+          name: 'Flat Roof',
+          type: 'gable',
+          bss: { cover: 'floor', pitch: 30, overhang: 0, ridge: 'north-south' },
+        }),
+      )
+      expect(gableUpdated).toContain('0 new warnings.')
+    })
+
     it('supports over room, over glazed light well, custom rect, north-south ridge, update_roof (preserving materials), and list_roofs drift reconciliation', async () => {
       await handleCreateProject(operations, { name: 'Terrace House', lot: { width: 5, depth: 20 } })
       await handleCreateRoom(operations, {

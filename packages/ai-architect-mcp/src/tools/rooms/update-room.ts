@@ -33,6 +33,7 @@ import { checkDesignGeometry, countNewWarnings } from '../read-check/geometry-ch
 import {
   BssInputSchema,
   type BssObject,
+  getRoomEnvelopeBounds,
   isPlainObject,
   polygonBounds,
   type Rect2D,
@@ -283,6 +284,26 @@ function tryResizeMezzanineViaEdges(
   return { ok: true }
 }
 
+function findTopNestedAncestor(
+  startRoom: ZoneNode,
+  startBss: BssObject,
+  floorRooms: readonly ZoneNode[],
+): ZoneNode | null {
+  const byName = new Map<string, ZoneNode>(floorRooms.map((r) => [normalizeName(r.name), r]))
+  const visited = new Set<string>([startRoom.id])
+  let parentName = startBss.in
+  let top: ZoneNode | null = null
+  while (typeof parentName === 'string' && parentName.trim().length > 0) {
+    const parent = byName.get(normalizeName(parentName))
+    if (!parent || visited.has(parent.id)) break
+    visited.add(parent.id)
+    top = parent
+    const rawBss = parent.metadata?.bss
+    parentName = isPlainObject(rawBss) && typeof rawBss.in === 'string' ? rawBss.in : undefined
+  }
+  return top
+}
+
 export async function handleUpdateRoom(
   operations: SceneOperations,
   input: UpdateRoomInput,
@@ -370,6 +391,7 @@ export async function handleUpdateRoom(
       targetFloor,
       orderedFloors,
       allRooms,
+      roomName: nextName,
       excludeRoomId: targetRoom.id,
     })
     if (!resolved.ok) return resolved.error
@@ -589,8 +611,61 @@ export async function handleUpdateRoom(
         }
 
         const isNestedChild = typeof mergedBss.in === 'string' || typeof currentBss.in === 'string'
+        const freshTargetRoom = (operations.getNode(targetRoom.id) as ZoneNode | null) ?? targetRoom
+        const floorRoomsNow = getAllProjectRooms(operations).filter(
+          (r) => r.parentId === targetFloor.id,
+        )
+        const topAncestor =
+          !oldMezzanine && !newMezzanine && typeof mergedBss.in === 'string'
+            ? findTopNestedAncestor(freshTargetRoom, mergedBss, floorRoomsNow)
+            : null
 
-        if (shouldUseCascadeRebuildPath(targetRoom, dependents)) {
+        if (topAncestor) {
+          const ancestorBss = reconcileRoomBss(
+            topAncestor,
+            targetFloor,
+            orderedFloors,
+            getAllProjectRooms(operations),
+            lotBounds,
+            roomsById,
+          )
+          const ancestorRect = getRoomEnvelopeBounds(topAncestor, floorRoomsNow)
+          const overrideMap = new Map<string, BssObject>([[targetRoom.id, mergedBss]])
+          const parentCollected = collectRoomDependents({
+            operations,
+            rootRoomId: topAncestor.id,
+            rootRoomName: topAncestor.name,
+            targetFloor,
+            orderedFloors,
+            lotBounds,
+            targetRect: ancestorRect,
+            overrideRoomBss: overrideMap,
+          })
+          if (!parentCollected.ok) {
+            operations.loadJSON(previousGraph)
+            return parentCollected.error
+          }
+          const rebuiltParent = runCascadeRebuild(
+            topAncestor,
+            topAncestor.name,
+            ancestorRect,
+            ancestorBss,
+            parentCollected.dependents,
+            targetRoom.id,
+            mergedBss,
+          )
+          if (!rebuiltParent.ok) {
+            operations.loadJSON(previousGraph)
+            return rebuiltParent.error
+          }
+          activeZoneId = rebuiltParent.trackedId
+          cascadeSummary = {
+            ...rebuiltParent.summary,
+            nestedRooms: rebuiltParent.summary.nestedRooms.filter(
+              (n) => normalizeName(n) !== normalizeName(nextName),
+            ),
+          }
+        } else if (shouldUseCascadeRebuildPath(targetRoom, dependents)) {
           const rebuildRes = runCascadeRebuild(
             targetRoom,
             nextName,
@@ -761,6 +836,9 @@ export async function handleUpdateRoom(
                     applyRenameSyncIfNeeded()
                   })
                 }
+                const parentFloorRooms = getAllProjectRooms(operations).filter(
+                  (r) => r.parentId === targetFloor.id,
+                )
                 const parentBss = reconcileRoomBss(
                   parentRoom,
                   targetFloor,
@@ -769,6 +847,7 @@ export async function handleUpdateRoom(
                   lotBounds,
                   roomsById,
                 )
+                const parentRect = getRoomEnvelopeBounds(parentRoom, parentFloorRooms)
                 const overrideMap = new Map<string, BssObject>([[targetRoom.id, mergedBss]])
                 const parentCollected = collectRoomDependents({
                   operations,
@@ -777,7 +856,7 @@ export async function handleUpdateRoom(
                   targetFloor,
                   orderedFloors,
                   lotBounds,
-                  targetRect: polygonBounds(parentRoom.polygon),
+                  targetRect: parentRect,
                   overrideRoomBss: overrideMap,
                 })
                 if (!parentCollected.ok) {
@@ -787,7 +866,7 @@ export async function handleUpdateRoom(
                 const rebuiltParent = runCascadeRebuild(
                   parentRoom,
                   parentRoom.name,
-                  polygonBounds(parentRoom.polygon),
+                  parentRect,
                   parentBss,
                   parentCollected.dependents,
                   targetRoom.id,

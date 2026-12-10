@@ -5,7 +5,6 @@ import { z } from 'zod'
 import { type ToolResult, toolError, toolSuccess } from '../../helpers/errors'
 import { applyLotDimensions, getSiteNode, saveDraft } from '../../helpers/scene'
 import {
-  DEFAULT_EXTERIOR_WALL_THICKNESS_M,
   formatNumber,
   formatWarningsLine,
   isValidLotDimension,
@@ -79,7 +78,6 @@ export async function handleSetLot(
     )
   }
 
-  const usableInteriorWidth = Number((width - DEFAULT_EXTERIOR_WALL_THICKNESS_M).toFixed(2))
   const lotBounds = computeLotBounds(width, depth)
   const usableW = Number((lotBounds.innerMaxX - lotBounds.innerMinX).toFixed(2))
   const usableD = Number((lotBounds.innerMaxZ - lotBounds.innerMinZ).toFixed(2))
@@ -88,7 +86,6 @@ export async function handleSetLot(
     [
       `Set lot to ${formatNumber(width)} x ${formatNumber(depth)} m (${formatNumber(area)} m²).`,
       'Front edge: lot south edge. Defaults applied: frontEdge = south, northRotation = 0.',
-      `Usable interior width (with ${formatNumber(DEFAULT_EXTERIOR_WALL_THICKNESS_M)} m exterior walls): ${formatNumber(usableInteriorWidth)} m.`,
       `Usable interior footprint: ${formatNumber(usableW)} x ${formatNumber(usableD)} m (0.1 m perimeter wall inset on each side).`,
       formatWarningsLine(warningCount),
     ].join('\n'),

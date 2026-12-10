@@ -6,6 +6,7 @@ import {
   type AnyNode,
   type AnyNodeId,
   getActiveRoofHeight,
+  getRoofSegmentVisibleTopBounds,
   getSegmentSlopeFrame,
   LevelNode,
   RoofNode,
@@ -28,7 +29,7 @@ import {
   unknownFloorError,
 } from '../floors/helpers'
 import { checkDesignGeometry, countNewWarnings } from '../read-check/geometry-check'
-import { isPlainObject, type Rect2D } from '../rooms/bss'
+import { isPlainObject, type LotBounds, type Rect2D } from '../rooms/bss'
 import { applyAgentOp, readLotBoundsForRooms, runScopedHistoryStep } from '../rooms/helpers'
 import {
   findExteriorDuplicateName,
@@ -44,6 +45,7 @@ import {
   type AiRoofType,
   isGlazedSupportedRoofType,
   isRidgeRoofType,
+  ROOF_MIN_SIZE_M,
   ROOF_SYSTEMS,
   ROOF_TYPES,
   RoofBssInputSchema,
@@ -181,19 +183,121 @@ function extractPreservedRoofMaterials(
   return { roofFields, fasciaFields, glazedSlots }
 }
 
+function clampFloorCoverRoofToLotBounds(
+  operations: SceneOperations,
+  roofId: AnyNodeId,
+  lotBounds: LotBounds,
+): void {
+  const roof = operations.getNode(roofId) as RoofNode | null
+  if (!roof) return
+
+  const cos = Math.cos(roof.rotation)
+  const sin = Math.sin(roof.rotation)
+  const toWorld = (lx: number, lz: number): [number, number] => [
+    roof.position[0] + lx * cos + lz * sin,
+    roof.position[2] - lx * sin + lz * cos,
+  ]
+
+  const segmentIds = roof.children
+    .map((id) => operations.getNode(id as AnyNodeId))
+    .filter((n): n is RoofSegmentNode => n?.type === 'roof-segment')
+    .map((s) => s.id)
+
+  for (const segId of segmentIds) {
+    operations.updateNode(segId, { wallThickness: 0 })
+  }
+
+  for (const segId of segmentIds) {
+    const seg = operations.getNode(segId) as RoofSegmentNode | null
+    if (!seg) continue
+    const sc = Math.cos(seg.rotation)
+    const ss = Math.sin(seg.rotation)
+    const vis = getRoofSegmentVisibleTopBounds(seg)
+    let minX = Number.POSITIVE_INFINITY
+    let maxX = Number.NEGATIVE_INFINITY
+    let minZ = Number.POSITIVE_INFINITY
+    let maxZ = Number.NEGATIVE_INFINITY
+    for (const [sx, sz] of [
+      [vis.minX, vis.minZ],
+      [vis.maxX, vis.minZ],
+      [vis.maxX, vis.maxZ],
+      [vis.minX, vis.maxZ],
+    ] as const) {
+      const rx = seg.position[0] + sx * sc + sz * ss
+      const rz = seg.position[2] - sx * ss + sz * sc
+      const [wx, wz] = toWorld(rx, rz)
+      if (wx < minX) minX = wx
+      if (wx > maxX) maxX = wx
+      if (wz < minZ) minZ = wz
+      if (wz > maxZ) maxZ = wz
+    }
+
+    const wOver = Math.max(0, lotBounds.minX - minX)
+    const eOver = Math.max(0, maxX - lotBounds.maxX)
+    const nOver = Math.max(0, lotBounds.minZ - minZ)
+    const sOver = Math.max(0, maxZ - lotBounds.maxZ)
+    if (wOver <= 1e-4 && eOver <= 1e-4 && nOver <= 1e-4 && sOver <= 1e-4) continue
+
+    const totalCos = Math.abs(cos * sc - sin * ss)
+    const totalSin = Math.abs(sin * sc + cos * ss)
+    const shrinkW = totalCos * (wOver + eOver) + totalSin * (nOver + sOver)
+    const shrinkD = totalSin * (wOver + eOver) + totalCos * (nOver + sOver)
+    const nextWidth = Math.max(ROOF_MIN_SIZE_M, Number((seg.width - shrinkW).toFixed(4)))
+    const nextDepth = Math.max(ROOF_MIN_SIZE_M, Number((seg.depth - shrinkD).toFixed(4)))
+
+    const shiftWorldX = (wOver - eOver) / 2
+    const shiftWorldZ = (nOver - sOver) / 2
+
+    if (segmentIds.length === 1) {
+      const currentRoof = operations.getNode(roofId) as RoofNode
+      operations.updateNode(roofId, {
+        position: [
+          Number((currentRoof.position[0] + shiftWorldX).toFixed(4)),
+          currentRoof.position[1],
+          Number((currentRoof.position[2] + shiftWorldZ).toFixed(4)),
+        ],
+      })
+      operations.updateNode(segId, { width: nextWidth, depth: nextDepth })
+    } else {
+      const localShiftX = shiftWorldX * cos - shiftWorldZ * sin
+      const localShiftZ = shiftWorldX * sin + shiftWorldZ * cos
+      operations.updateNode(segId, {
+        width: nextWidth,
+        depth: nextDepth,
+        position: [
+          Number((seg.position[0] + localShiftX).toFixed(4)),
+          seg.position[1],
+          Number((seg.position[2] + localShiftZ).toFixed(4)),
+        ],
+      })
+    }
+  }
+}
+
 function buildManualRoofOnHostLevel(params: {
   operations: SceneOperations
   roofName: string
   targetFloor: LevelNode
   orderedFloors: readonly LevelNode[]
+  lotBounds: LotBounds
   type: AiRoofType
   system: AiRoofSystem
   bss: RoofBssObject
   rect: Rect2D
   preserved?: PreservedRoofMaterials
 }): { roofId: AnyNodeId } {
-  const { operations, roofName, targetFloor, orderedFloors, type, system, bss, rect, preserved } =
-    params
+  const {
+    operations,
+    roofName,
+    targetFloor,
+    orderedFloors,
+    lotBounds,
+    type,
+    system,
+    bss,
+    rect,
+    preserved,
+  } = params
   const targetIdx = orderedFloors.findIndex((f) => f.id === targetFloor.id)
   const aboveVisible =
     targetIdx >= 0 && targetIdx < orderedFloors.length - 1 ? orderedFloors[targetIdx + 1]! : null
@@ -239,6 +343,7 @@ function buildManualRoofOnHostLevel(params: {
   const planOverhang = bss.overhang ?? (type === 'flat' ? 0.3 : 0.6)
   const wallHeight = bss.wall_height ?? 0
 
+  const zeroCoverOverhang = bss.cover === 'floor' && (bss.overhang ?? 0) === 0
   const baseSegment = RoofSegmentNode.parse({
     roofType: type,
     roofSystem: system,
@@ -247,6 +352,7 @@ function buildManualRoofOnHostLevel(params: {
     pitch,
     overhang: planOverhang,
     wallHeight,
+    ...(zeroCoverOverhang ? { wallThickness: 0 } : {}),
     position: [0, 0, 0],
     ...(preserved?.fasciaFields ?? {}),
     ...(system === 'glazed' && preserved?.glazedSlots ? { slots: preserved.glazedSlots } : {}),
@@ -296,6 +402,10 @@ function buildManualRoofOnHostLevel(params: {
   operations.createNode(finalRoof, hostLevel.id)
   operations.createNode(segWithParent, finalRoof.id)
 
+  if (zeroCoverOverhang) {
+    clampFloorCoverRoofToLotBounds(operations, finalRoof.id, lotBounds)
+  }
+
   if (isPascalRoofContainerLevel(hostLevel)) {
     const peak = getActiveRoofHeight(segWithParent)
     const minHeight = Math.max(elevation + wallHeight + peak, 0.2)
@@ -311,12 +421,13 @@ function applyCreateRoofCore(params: {
   operations: SceneOperations
   roofName: string
   targetFloor: LevelNode
+  lotBounds: LotBounds
   type: AiRoofType
   system: AiRoofSystem
   bss: RoofBssObject
   preserved?: PreservedRoofMaterials
 }): { roofId: AnyNodeId } {
-  const { operations, roofName, targetFloor, type, system, bss, preserved } = params
+  const { operations, roofName, targetFloor, lotBounds, type, system, bss, preserved } = params
   const pitch = bss.pitch ?? (type === 'flat' ? 0 : 30)
   const planOverhang = bss.overhang ?? (type === 'flat' ? 0.3 : 0.6)
   const wallHeight = bss.wall_height ?? 0
@@ -378,6 +489,10 @@ function applyCreateRoofCore(params: {
         })
       }
     }
+  }
+
+  if (bss.cover === 'floor' && (bss.overhang ?? 0) === 0) {
+    clampFloorCoverRoofToLotBounds(operations, roofId, lotBounds)
   }
 
   return { roofId }
@@ -470,6 +585,7 @@ export async function handleCreateRoof(
           operations,
           roofName,
           targetFloor,
+          lotBounds,
           type,
           system,
           bss: finalBss,
@@ -480,6 +596,7 @@ export async function handleCreateRoof(
           roofName,
           targetFloor,
           orderedFloors,
+          lotBounds,
           type,
           system,
           bss: finalBss,
@@ -669,6 +786,7 @@ export async function handleUpdateRoof(
           operations,
           roofName: nextName,
           targetFloor: coveredFloor,
+          lotBounds,
           type: nextType,
           system: nextSystem,
           bss: finalBss,
@@ -680,6 +798,7 @@ export async function handleUpdateRoof(
           roofName: nextName,
           targetFloor: coveredFloor,
           orderedFloors,
+          lotBounds,
           type: nextType,
           system: nextSystem,
           bss: finalBss,

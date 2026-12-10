@@ -815,9 +815,21 @@ export function resolveRoofBssRect(params: {
         ),
       }
     }
+    let rect = bounds
+    if ((bss.overhang ?? 0) === 0) {
+      const clamped: Rect2D = {
+        minX: Math.max(bounds.minX, lotBounds.minX),
+        maxX: Math.min(bounds.maxX, lotBounds.maxX),
+        minZ: Math.max(bounds.minZ, lotBounds.minZ),
+        maxZ: Math.min(bounds.maxZ, lotBounds.maxZ),
+      }
+      if (clamped.maxX > clamped.minX && clamped.maxZ > clamped.minZ) {
+        rect = clamped
+      }
+    }
     return {
       ok: true,
-      rect: bounds,
+      rect,
       scopeSummary: 'covering floor',
       bss,
     }

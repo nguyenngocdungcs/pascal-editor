@@ -142,7 +142,7 @@ export const ItemBssInputSchema = z
       .string()
       .optional()
       .describe(
-        'Place against a room wall as "<room> / <side> wall" (e.g. "Bedroom 1 / north wall"). Required for wall-attached items.',
+        'Place against a room wall as "<room> / <side>" or "<room> / <side> wall" (e.g. "Bedroom 1 / north wall"). Required for wall-attached items.',
       ),
     on: z
       .string()
@@ -274,7 +274,7 @@ export function parseItemAgainstString(
       error: toolError(
         'invalid_placement',
         `Invalid "against" target "${rawAgainst}".`,
-        'Use the exact wall name format "<room> / <side> wall" (e.g. "Bedroom 1 / north wall").',
+        'Use the wall format "<room> / <side>" or "<room> / <side> wall" (e.g. "Bedroom 1 / north wall").',
       ),
     }
   }
@@ -283,14 +283,14 @@ export function parseItemAgainstString(
   if (FORBIDDEN_DIRECTION_RE.test(rawSidePart)) {
     return { ok: false, error: invalidDirectionError(rawSidePart) }
   }
-  const match = /^(north|south|east|west)\s+wall$/i.exec(rawSidePart)
+  const match = /^(north|south|east|west)(?:\s+wall)?$/i.exec(rawSidePart)
   if (!room || !match) {
     return {
       ok: false,
       error: toolError(
         'invalid_placement',
         `Invalid "against" target "${rawAgainst}".`,
-        'Use the exact wall name format "<room> / <side> wall" with north, south, east, or west (e.g. "Bedroom 1 / north wall").',
+        'Use the wall format "<room> / <side>" or "<room> / <side> wall" with north, south, east, or west (e.g. "Bedroom 1 / north wall").',
       ),
     }
   }

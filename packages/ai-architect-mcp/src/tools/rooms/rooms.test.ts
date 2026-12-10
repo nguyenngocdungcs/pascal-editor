@@ -1201,7 +1201,7 @@ describe('Room MCP tools (Group 3)', () => {
       )
       expect(closetRes).toContain('Created "Closet" on floor 1: 5.6 x 1.0 m (5.6 m²).')
 
-      // Rejects child exceeding parent bounds (invalid_size)
+      // Rejects child exceeding parent bounds (invalid_size) with child room name
       const tooBig = parseError(
         await handleCreateRoom(operations, {
           name: 'Too Big',
@@ -1210,6 +1210,7 @@ describe('Room MCP tools (Group 3)', () => {
         }),
       )
       expect(tooBig.code).toBe('invalid_size')
+      expect(tooBig.message).toContain('"Too Big" (6.5 x 2.0 m) exceeds "Master Bedroom" bounds')
 
       // Rejects outdoor: true inside an indoor room (invalid_placement)
       const outdoorInside = parseError(
@@ -1297,11 +1298,112 @@ describe('Room MCP tools (Group 3)', () => {
         }),
       )
       expect(failShrink.code).toBe('invalid_size')
+      expect(failShrink.message).toContain(
+        '"Master WC" (1.6 x 2.2 m) exceeds "Master Bedroom" bounds',
+      )
 
       // All original geometry is intact after rollback
       const masterRollback = boundsOf(getRoom(operations, 'Master Bedroom'))
       expect(masterRollback.maxX - masterRollback.minX).toBeCloseTo(6.0, 3)
       expect(boundsOf(getRoom(operations, 'Master WC'))).toEqual(wcAfter)
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+    })
+
+    it('preserves declarative BSS and updates 2-level nested full-width sliced rooms cleanly', async () => {
+      await handleCreateProject(operations, {
+        name: 'Two-Level Nested House',
+        lot: { width: 5, depth: 20 },
+      })
+      await handleAddFloor(operations, {})
+
+      // Floor 1 Hall (11.0 m deep) + 2 full-width nested bedrooms + 2 nested WCs
+      await handleCreateRoom(operations, {
+        name: 'Front Balcony',
+        floor: 1,
+        bss: { width: 'full', depth: 2.0, from: 'lot south edge', outdoor: true },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Floor 1 Hall',
+        floor: 1,
+        bss: { width: 'full', depth: 11.0, north_of: 'Front Balcony' },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Master Bedroom',
+        floor: 1,
+        bss: { in: 'Floor 1 Hall', width: 'full', depth: 5.0, align: 'south' },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Master WC',
+        floor: 1,
+        bss: { in: 'Master Bedroom', width: 1.6, depth: 2.2, align: 'north-east' },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Back Bedroom',
+        floor: 1,
+        bss: { in: 'Floor 1 Hall', width: 'full', depth: 3.6, align: 'north' },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Back WC',
+        floor: 1,
+        bss: { in: 'Back Bedroom', width: 1.6, depth: 2.0, align: 'south-east' },
+      })
+
+      // check_design must report 0 warnings (no ancestor-descendant room_overlap false positive)
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+
+      // list_rooms must preserve declarative north_of / in BSS (no false drift to `at`)
+      const listedBefore = getText(await handleListRooms(operations, { floor: 1 }))
+      expect(listedBefore).toContain('"north_of":"Front Balcony"')
+      expect(listedBefore).toContain('"in":"Floor 1 Hall"')
+      expect(listedBefore).toContain('"in":"Master Bedroom"')
+      expect(listedBefore).toContain('"in":"Back Bedroom"')
+      expect(listedBefore).not.toContain('"at":')
+
+      // Resize Master Bedroom from 5.0 -> 5.4 inside Floor 1 Hall
+      const updated = getText(
+        await handleUpdateRoom(operations, {
+          name: 'Master Bedroom',
+          bss: { in: 'Floor 1 Hall', width: 'full', depth: 5.4, align: 'south' },
+        }),
+      )
+      expect(updated).toContain('Updated "Master Bedroom" on floor 1: 4.8 x 5.4 m')
+      expect(updated).toContain('0 new warnings.')
+
+      const hallBounds = boundsOf(getRoom(operations, 'Floor 1 Hall'))
+      const masterBounds = boundsOf(getRoom(operations, 'Master Bedroom'))
+      const backBounds = boundsOf(getRoom(operations, 'Back Bedroom'))
+      const masterWcBounds = boundsOf(getRoom(operations, 'Master WC'))
+      const backWcBounds = boundsOf(getRoom(operations, 'Back WC'))
+      expect(masterBounds.maxZ - masterBounds.minZ).toBeCloseTo(5.4, 2)
+      expect(hallBounds.maxZ - hallBounds.minZ).toBeCloseTo(2.0, 2)
+      expect(backBounds.maxZ - backBounds.minZ).toBeCloseTo(3.6, 2)
+      expect(masterWcBounds.maxX).toBeCloseTo(masterBounds.maxX, 2)
+      expect(backWcBounds.maxX).toBeCloseTo(backBounds.maxX, 2)
+
+      // list_rooms still preserves declarative BSS and check_design still passes with 0 warnings
+      const listedAfter = getText(await handleListRooms(operations, { floor: 1 }))
+      expect(listedAfter).toContain('"north_of":"Front Balcony"')
+      expect(listedAfter).toContain('"in":"Floor 1 Hall"')
+      expect(listedAfter).not.toContain('"at":')
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+
+      // Oversized Master Bedroom overlapping sibling Back Bedroom is rejected cleanly without losing rooms
+      const overlapErr = parseError(
+        await handleUpdateRoom(operations, {
+          name: 'Master Bedroom',
+          bss: { in: 'Floor 1 Hall', width: 'full', depth: 8.0, align: 'south' },
+        }),
+      )
+      expect(overlapErr.code).toBe('invalid_placement')
+      expect(overlapErr.message).toContain('overlaps sibling room')
+      expect(boundsOf(getRoom(operations, 'Master Bedroom'))).toEqual(masterBounds)
+      expect(boundsOf(getRoom(operations, 'Back Bedroom'))).toEqual(backBounds)
       expect(getText(await handleCheckDesign(operations, {}))).toBe(
         'Design check passed: 0 warnings.',
       )

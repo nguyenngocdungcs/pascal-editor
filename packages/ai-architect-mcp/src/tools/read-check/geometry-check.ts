@@ -279,7 +279,9 @@ export function checkDesignGeometry(
     if (lotBounds) {
       const bssRects = new Map<string, [number, number][]>()
       const nestedParentByRoomId = new Map<string, string>()
+      const roomByNormName = new Map<string, ZoneNode>()
       for (const room of floorRooms) {
+        roomByNormName.set(normalizeName(room.name), room)
         const rawBss = room.metadata?.bss
         if (!isPlainObject(rawBss)) continue
         const validated = validateAndNormalizeBss(rawBss)
@@ -292,6 +294,7 @@ export function checkDesignGeometry(
           targetFloor: floor,
           orderedFloors,
           allRooms,
+          roomName: room.name,
           excludeRoomId: room.id,
         })
         if (resolved.ok) {
@@ -299,15 +302,30 @@ export function checkDesignGeometry(
         }
       }
 
+      const isAncestor = (candidateAncestor: ZoneNode, node: ZoneNode): boolean => {
+        const targetName = normalizeName(candidateAncestor.name)
+        const visited = new Set<string>([node.id])
+        let curr: ZoneNode | undefined = node
+        while (curr) {
+          const parentName = nestedParentByRoomId.get(curr.id)
+          if (!parentName) return false
+          if (parentName === targetName) return true
+          const parentRoom = roomByNormName.get(parentName)
+          if (!parentRoom || visited.has(parentRoom.id)) return false
+          visited.add(parentRoom.id)
+          curr = parentRoom
+        }
+        return false
+      }
+      const isNestedAncestor = (roomA: ZoneNode, roomB: ZoneNode): boolean =>
+        isAncestor(roomA, roomB) || isAncestor(roomB, roomA)
+
       for (let i = 0; i < floorRooms.length; i++) {
         for (let j = i + 1; j < floorRooms.length; j++) {
           const a = floorRooms[i]!
           const b = floorRooms[j]!
           if (a.hostZoneId === b.id || b.hostZoneId === a.id) continue
-          if (
-            nestedParentByRoomId.get(a.id) === normalizeName(b.name) ||
-            nestedParentByRoomId.get(b.id) === normalizeName(a.name)
-          ) {
+          if (isNestedAncestor(a, b)) {
             continue
           }
           const pairKey = [a.id, b.id].sort().join(':')

@@ -10,7 +10,7 @@ import type {
 import type { SceneOperations } from '@pascal-app/mcp'
 import { type ToolErrorResult, toolError } from '../../helpers/errors'
 import { normalizeName } from '../../helpers/names'
-import { DEFAULT_INTERIOR_WALL_THICKNESS_M } from '../../helpers/units'
+import { DEFAULT_INTERIOR_WALL_THICKNESS_M, formatNumber } from '../../helpers/units'
 import {
   type CrossFloorRelocateSnapshot,
   getAllLightWells,
@@ -213,6 +213,7 @@ export function collectRoomDependents(params: {
       targetFloor,
       orderedFloors,
       allRooms: [...otherFloorRooms, ...simulatedFloorRooms],
+      roomName: dep.zone.name,
       excludeRoomId: dep.zone.id,
     })
     if (!resolved.ok) {
@@ -231,6 +232,35 @@ export function collectRoomDependents(params: {
       bss: dep.bss,
       nextRect: resolved.resolved.rect,
     })
+  }
+
+  for (let i = 0; i < dependentRooms.length; i++) {
+    for (let j = i + 1; j < dependentRooms.length; j++) {
+      const a = dependentRooms[i]!
+      const b = dependentRooms[j]!
+      if (a.relation !== 'nested' || b.relation !== 'nested') continue
+      if (!a.bss.in || !b.bss.in || normalizeName(a.bss.in) !== normalizeName(b.bss.in)) {
+        continue
+      }
+      const overlapW = Math.max(
+        0,
+        Math.min(a.nextRect.maxX, b.nextRect.maxX) - Math.max(a.nextRect.minX, b.nextRect.minX),
+      )
+      const overlapD = Math.max(
+        0,
+        Math.min(a.nextRect.maxZ, b.nextRect.maxZ) - Math.max(a.nextRect.minZ, b.nextRect.minZ),
+      )
+      if (overlapW * overlapD > 0.01) {
+        return {
+          ok: false,
+          error: toolError(
+            'invalid_placement',
+            `"${a.zone.name}" overlaps sibling room "${b.zone.name}" inside "${a.bss.in}" by ${formatNumber(Number((overlapW * overlapD).toFixed(2)))} m².`,
+            `Reduce room dimensions or adjust alignment inside "${a.bss.in}" so "${a.zone.name}" and "${b.zone.name}" do not overlap.`,
+          ),
+        }
+      }
+    }
   }
 
   const roomsToRebuild = dependentRooms.filter((dep) => {
@@ -529,6 +559,7 @@ export function rebuildDependentRoomsFromSnapshots(params: {
       targetFloor,
       orderedFloors,
       allRooms,
+      roomName: dep.zone.name,
     })
     if (!resolved.ok) return resolved
 

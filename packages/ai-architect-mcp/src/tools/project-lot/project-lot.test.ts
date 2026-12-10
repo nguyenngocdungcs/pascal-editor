@@ -430,7 +430,7 @@ describe('Project & Lot MCP tools', () => {
       expect(text).toContain(
         'Front edge: lot south edge. Defaults applied: frontEdge = south, northRotation = 0.',
       )
-      expect(text).toContain('Usable interior width (with 0.2 m exterior walls): 4.85 m.')
+      expect(text).not.toContain('Usable interior width')
       expect(text).toContain(
         'Usable interior footprint: 4.85 x 19.75 m (0.1 m perimeter wall inset on each side).',
       )
@@ -522,7 +522,9 @@ describe('Project & Lot MCP tools', () => {
       // Shrink lot width to 4.0 m (halfW = 2.0 m): both rooms extend beyond +-2.0 m
       const text = getText(await handleSetLot(operations, { width: 4, depth: 15 }))
       expect(text).toContain('Set lot to 4.0 x 15.0 m (60.0 m²).')
-      expect(text).toContain('Usable interior width (with 0.2 m exterior walls): 3.8 m.')
+      expect(text).toContain(
+        'Usable interior footprint: 3.8 x 14.8 m (0.1 m perimeter wall inset on each side).',
+      )
       expect(text).toContain('2 new warnings. Call check_design to read them.')
 
       // Rooms are preserved

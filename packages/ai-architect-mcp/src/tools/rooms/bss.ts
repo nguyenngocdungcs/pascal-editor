@@ -222,6 +222,52 @@ export function polygonBounds(polygon: readonly [number, number][]): Rect2D {
   return { minX, maxX, minZ, maxZ }
 }
 
+/**
+ * Compute the union bounding box of `room.polygon` together with all of its
+ * nested descendants (`bss.in` chain on the same floor, with cycle guard).
+ * Needed because Pascal slices a parent room's polygon when full-width or
+ * corner-nested child rooms are carved out of it.
+ */
+export function getRoomEnvelopeBounds(room: ZoneNode, floorRooms: readonly ZoneNode[]): Rect2D {
+  let minX = Number.POSITIVE_INFINITY
+  let maxX = Number.NEGATIVE_INFINITY
+  let minZ = Number.POSITIVE_INFINITY
+  let maxZ = Number.NEGATIVE_INFINITY
+
+  const expand = (poly: readonly [number, number][]) => {
+    if (poly.length < 3) return
+    const b = polygonBounds(poly)
+    if (b.minX < minX) minX = b.minX
+    if (b.maxX > maxX) maxX = b.maxX
+    if (b.minZ < minZ) minZ = b.minZ
+    if (b.maxZ > maxZ) maxZ = b.maxZ
+  }
+
+  expand(room.polygon)
+
+  const visitedIds = new Set<string>([room.id])
+  const queueNames = new Set<string>([normalizeName(room.name)])
+  let added = true
+  while (added) {
+    added = false
+    for (const candidate of floorRooms) {
+      if (visitedIds.has(candidate.id)) continue
+      const rawBss = candidate.metadata?.bss
+      if (!isPlainObject(rawBss) || typeof rawBss.in !== 'string') continue
+      if (!queueNames.has(normalizeName(rawBss.in))) continue
+      visitedIds.add(candidate.id)
+      queueNames.add(normalizeName(candidate.name))
+      expand(candidate.polygon)
+      added = true
+    }
+  }
+
+  if (!Number.isFinite(minX)) {
+    return polygonBounds(room.polygon)
+  }
+  return { minX, maxX, minZ, maxZ }
+}
+
 export function computeLotBounds(lotWidth: number, lotDepth: number): LotBounds {
   const halfW = Number((lotWidth / 2).toFixed(4))
   const halfD = Number((lotDepth / 2).toFixed(4))
@@ -708,7 +754,9 @@ export type ResolveRectContext = {
   targetFloor: LevelNode
   orderedFloors: readonly LevelNode[]
   allRooms: readonly ZoneNode[]
-  /** Room name being updated (excluded as self-reference). */
+  /** Room name being created or updated (used in bounds error messages). */
+  roomName?: string
+  /** Room ID being updated (excluded as self-reference). */
   excludeRoomId?: string
 }
 
@@ -741,12 +789,11 @@ export function resolveBssRect(
   bss: BssObject,
   ctx: ResolveRectContext,
 ): { ok: true; resolved: ResolvedPlacement } | { ok: false; error: ToolErrorResult } {
-  const { lotBounds, targetFloor, orderedFloors, allRooms, excludeRoomId } = ctx
+  const { lotBounds, targetFloor, orderedFloors, allRooms, excludeRoomId, roomName } = ctx
   const isOutdoor = bss.outdoor === true
   const isMezzanine = bss.mezzanine === true
-  const sameFloorRooms = allRooms.filter(
-    (r) => r.parentId === targetFloor.id && r.id !== excludeRoomId,
-  )
+  const allFloorRooms = allRooms.filter((r) => r.parentId === targetFloor.id)
+  const sameFloorRooms = allFloorRooms.filter((r) => r.id !== excludeRoomId)
 
   let hostBounds: Rect2D | null = null
   if (isMezzanine && bss.host_room) {
@@ -786,7 +833,7 @@ export function resolveBssRect(
         ),
       }
     }
-    hostBounds = polygonBounds(hostSameFloor.polygon)
+    hostBounds = getRoomEnvelopeBounds(hostSameFloor, allFloorRooms)
   }
 
   const usableMinX = hostBounds ? hostBounds.minX : isOutdoor ? lotBounds.minX : lotBounds.innerMinX
@@ -893,7 +940,7 @@ export function resolveBssRect(
       }
     }
 
-    const parentRect = polygonBounds(parentRoom.polygon)
+    const parentRect = getRoomEnvelopeBounds(parentRoom, allFloorRooms)
     const align: BssAlign = bss.align ?? 'north-west'
     appliedAlign = align
     const effectiveGap = align === 'center' ? 0 : gap
@@ -961,11 +1008,12 @@ export function resolveBssRect(
       minZ < parentRect.minZ - 1e-4 ||
       maxZ > parentRect.maxZ + 1e-4
     ) {
+      const childLabel = roomName?.trim() ? `"${roomName.trim()}"` : 'Child room'
       return {
         ok: false,
         error: toolError(
           'invalid_size',
-          `Child room (${formatNumber(reqW)} x ${formatNumber(reqD)} m) exceeds "${parentRoom.name}" bounds (max ${formatNumber(availW)} x ${formatNumber(availD)} m).`,
+          `${childLabel} (${formatNumber(reqW)} x ${formatNumber(reqD)} m) exceeds "${parentRoom.name}" bounds (max ${formatNumber(availW)} x ${formatNumber(availD)} m).`,
           `Reduce width to at most ${formatNumber(availW)} m, depth to at most ${formatNumber(availD)} m, or reduce gap inside "${parentRoom.name}".`,
         ),
       }
@@ -1041,7 +1089,7 @@ export function resolveBssRect(
         ),
       }
     }
-    const anchor = polygonBounds(anchorRoom.polygon)
+    const anchor = getRoomEnvelopeBounds(anchorRoom, allFloorRooms)
     if (bss.north_of !== undefined || bss.south_of !== undefined) {
       const align: BssAlign = bss.align ?? 'west'
       appliedAlign = align
@@ -1121,7 +1169,7 @@ export function resolveBssRect(
         ),
       }
     }
-    const below = polygonBounds(belowRoom.polygon)
+    const below = getRoomEnvelopeBounds(belowRoom, lowerRooms)
     const belowW = roundToGrid(below.maxX - below.minX)
     const belowD = roundToGrid(below.maxZ - below.minZ)
     if (bss.width === 'full') {

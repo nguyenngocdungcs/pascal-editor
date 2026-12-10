@@ -40,6 +40,7 @@ import {
   type BssDirection,
   type BssObject,
   computeLotBounds,
+  getRoomEnvelopeBounds,
   isPlainObject,
   type LotBounds,
   polygonBounds,
@@ -1062,12 +1063,14 @@ export function reconcileRoomBss(
     targetFloor,
     orderedFloors,
     allRooms,
+    roomName: zone.name,
     excludeRoomId: zone.id,
   })
   if (!resolved.ok) {
     return synthesizeFallbackBss(zone, lotBounds, roomsById)
   }
-  const actual = polygonBounds(zone.polygon)
+  const floorRooms = allRooms.filter((r) => r.parentId === targetFloor.id)
+  const actual = getRoomEnvelopeBounds(zone, floorRooms)
   if (!rectsMatch(actual, resolved.resolved.rect)) {
     return synthesizeFallbackBss(zone, lotBounds, roomsById)
   }
