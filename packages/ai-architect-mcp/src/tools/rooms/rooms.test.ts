@@ -25,6 +25,8 @@ import type { ToolErrorPayload, ToolResult } from '../../helpers/errors'
 import { createIsolatedSceneRuntime } from '../../helpers/scene'
 import { createAiArchitectMcpServer } from '../../server'
 import { handleAddFloor } from '../floors'
+import { handleCreateItem, handleListItems } from '../items'
+import { handleCreateOpening, handleListOpenings } from '../openings'
 import { handleCreateProject } from '../project-lot'
 import { handleCheckDesign } from '../read-check'
 import { handleCreateRoom, handleListRooms, handleRemoveRoom, handleUpdateRoom } from './index'
@@ -1046,6 +1048,263 @@ describe('Room MCP tools (Group 3)', () => {
       )
       expect(okText).not.toContain('open_sides')
       expect(getRoom(operations, 'Hall').metadata?.bss).not.toHaveProperty('open_sides')
+    })
+
+    it('open_sides on L-shaped room does not cut into nested child walls, and open_to opens only shared boundary', async () => {
+      await handleCreateProject(operations, {
+        name: 'L-Shape Open House',
+        lot: { width: 6, depth: 12 },
+      })
+
+      // Living & Kitchen: 5.8 x 5.0 m (x [-2.9..2.9], z [0.9..5.9])
+      await handleCreateRoom(operations, {
+        name: 'Living & Kitchen',
+        bss: { width: 'full', depth: 5.0, from: 'lot south edge', gap: 0.1 },
+      })
+      // Nested WC in north-east corner of Living & Kitchen: 1.8 x 2.0 m (x [1.1..2.9], z [0.9..2.9])
+      await handleCreateRoom(operations, {
+        name: 'WC',
+        bss: { in: 'Living & Kitchen', width: 1.8, depth: 2.0, align: 'north-east' },
+      })
+      // Dining north of Living & Kitchen: 4.0 x 3.0 m (x [-2.9..1.1], z [-2.1..0.9])
+      await handleCreateRoom(operations, {
+        name: 'Dining',
+        bss: { width: 4.0, depth: 3.0, north_of: 'Living & Kitchen', align: 'west' },
+      })
+
+      // Set open_sides: ["north"] on L-shaped Living & Kitchen -> opens only x [-2.9..1.1] at z=0.9, NOT WC north wall or WC south partition
+      const opened = getText(
+        await handleUpdateRoom(operations, {
+          name: 'Living & Kitchen',
+          bss: {
+            width: 'full',
+            depth: 5.0,
+            from: 'lot south edge',
+            gap: 0.1,
+            open_sides: ['north'],
+          },
+        }),
+      )
+      expect(opened).toContain('0 new warnings.')
+
+      const seps = operations.findNodes({ type: 'separator' }) as SeparatorNode[]
+      expect(seps).toHaveLength(1)
+      expect(Math.min(seps[0]!.start[0], seps[0]!.end[0])).toBeCloseTo(-2.9, 3)
+      expect(Math.max(seps[0]!.start[0], seps[0]!.end[0])).toBeCloseTo(1.1, 3)
+      expect(seps[0]!.start[1]).toBeCloseTo(0.9, 3)
+
+      // WC's south wall at z=2.9 and east/north walls remain intact physical walls
+      const walls = operations.findNodes({ type: 'wall' }) as WallNode[]
+      const wcSouthWall = walls.find(
+        (w) =>
+          Math.abs(w.start[1] - 2.9) < 0.02 &&
+          Math.abs(w.end[1] - 2.9) < 0.02 &&
+          Math.min(w.start[0], w.end[0]) <= 1.15 &&
+          Math.max(w.start[0], w.end[0]) >= 2.85,
+      )
+      expect(wcSouthWall).toBeDefined()
+
+      // Test open_to: create two adjacent rooms where Hall opens ONLY to Back Hall 2
+      await handleCreateProject(operations, {
+        name: 'Open To House',
+        lot: { width: 5, depth: 20 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Main Hall',
+        bss: {
+          width: 'full',
+          depth: 3.0,
+          from: 'lot south edge',
+          gap: 3.0,
+          open_to: ['Back Hall 2'],
+        },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Bedroom A',
+        bss: { width: 3.8, depth: 3.0, north_of: 'Main Hall', align: 'west' },
+      })
+      // Create Back Hall 2 AFTER Main Hall without repeating open_sides -> shared segment opens cleanly
+      await handleCreateRoom(operations, {
+        name: 'Back Hall 2',
+        bss: { width: 1.0, depth: 3.0, north_of: 'Main Hall', align: 'east' },
+      })
+
+      const openToSeps = operations.findNodes({ type: 'separator' }) as SeparatorNode[]
+      expect(openToSeps).toHaveLength(1)
+      expect(Math.min(openToSeps[0]!.start[0], openToSeps[0]!.end[0])).toBeCloseTo(1.4, 3)
+      expect(Math.max(openToSeps[0]!.start[0], openToSeps[0]!.end[0])).toBeCloseTo(2.4, 3)
+      expect(openToSeps[0]!.start[1]).toBeCloseTo(4.0, 3)
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+    })
+  })
+
+  describe('nested rooms (in) and cascading BSS updates', () => {
+    it('nests corner room (L-shape parent) and center room (holed parent), computes true area, and validates constraints', async () => {
+      await handleCreateProject(operations, {
+        name: 'TopDown House',
+        lot: { width: 6, depth: 12 },
+      })
+
+      // Living & Kitchen: 5.8 x 6.0 m (34.8 m²)
+      await handleCreateRoom(operations, {
+        name: 'Living & Kitchen',
+        bss: { width: 'full', depth: 6.0, from: 'lot south edge' },
+      })
+
+      // Center-nested Elevator Shaft: 1.6 x 1.6 m (2.56 m²) -> creates hole in Living & Kitchen
+      const shaftRes = getText(
+        await handleCreateRoom(operations, {
+          name: 'Elevator Shaft',
+          bss: { in: 'Living & Kitchen', width: 1.6, depth: 1.6, align: 'center' },
+        }),
+      )
+      expect(shaftRes).toContain('Created "Elevator Shaft" on floor 0: 1.6 x 1.6 m (2.56 m²).')
+      expect(shaftRes).toContain('0 new warnings.')
+
+      const livingAfterHole = getRoom(operations, 'Living & Kitchen')
+      expect(livingAfterHole.holes.length).toBe(1)
+
+      // Upper floor Master Bedroom (5.8 x 5.0 = 29.0 m²) + corner Master WC (1.6 x 2.4 = 3.84 m², with gap 0.0)
+      await handleAddFloor(operations, {})
+      await handleCreateRoom(operations, {
+        name: 'Master Bedroom',
+        floor: 1,
+        bss: { width: 'full', depth: 5.0, from: 'lot north edge' },
+      })
+      const wcRes = getText(
+        await handleCreateRoom(operations, {
+          name: 'Master WC',
+          floor: 1,
+          bss: { in: 'Master Bedroom', width: 1.6, depth: 2.4, align: 'north-east' },
+        }),
+      )
+      expect(wcRes).toContain('Created "Master WC" on floor 1: 1.6 x 2.4 m (3.84 m²).')
+      expect(wcRes).toContain('0 new warnings.')
+
+      const masterAfterCorner = getRoom(operations, 'Master Bedroom')
+      expect(masterAfterCorner.polygon.length).toBeGreaterThan(4)
+
+      // list_rooms reports true remaining areas (minus nested child areas)
+      const listed = getText(await handleListRooms(operations))
+      expect(listed).toContain('"Living & Kitchen": 5.8 x 6.0 m (32.24 m²)')
+      expect(listed).toContain('"Master Bedroom": 5.8 x 5.0 m (25.16 m²)')
+
+      // Child room with width: "full" and gap inside parent
+      const closetRes = getText(
+        await handleCreateRoom(operations, {
+          name: 'Closet',
+          floor: 1,
+          bss: { in: 'Master Bedroom', width: 'full', depth: 1.0, align: 'south-west', gap: 0.2 },
+        }),
+      )
+      expect(closetRes).toContain('Created "Closet" on floor 1: 5.6 x 1.0 m (5.6 m²).')
+
+      // Rejects child exceeding parent bounds (invalid_size)
+      const tooBig = parseError(
+        await handleCreateRoom(operations, {
+          name: 'Too Big',
+          floor: 1,
+          bss: { in: 'Master Bedroom', width: 6.5, depth: 2.0, align: 'north-west' },
+        }),
+      )
+      expect(tooBig.code).toBe('invalid_size')
+
+      // Rejects outdoor: true inside an indoor room (invalid_placement)
+      const outdoorInside = parseError(
+        await handleCreateRoom(operations, {
+          name: 'Bad Patio',
+          floor: 1,
+          bss: { in: 'Master Bedroom', width: 2.0, depth: 2.0, outdoor: true },
+        }),
+      )
+      expect(outdoorInside.code).toBe('invalid_placement')
+
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+    })
+
+    it('cascades update_room move/resize to nested rooms, doors, and items, and rolls back atomically on invalid shrink', async () => {
+      await handleCreateProject(operations, {
+        name: 'Cascade House',
+        lot: { width: 8, depth: 14 },
+      })
+
+      // Master Bedroom: 5.0 x 5.0 m at x [0.1..5.1] from W, z [2.0..7.0] from S
+      await handleCreateRoom(operations, {
+        name: 'Master Bedroom',
+        bss: { width: 5.0, depth: 5.0, at: { x: 0.5, z: 2.0 } },
+      })
+      // Nested Master WC in north-east corner: 1.6 x 2.2 m
+      await handleCreateRoom(operations, {
+        name: 'Master WC',
+        bss: { in: 'Master Bedroom', width: 1.6, depth: 2.2, align: 'north-east' },
+      })
+      // Door on Master Bedroom / south
+      await handleCreateOpening(operations, {
+        kind: 'door',
+        bss: { on: 'Master Bedroom / south', width: 0.9, align: 'center' },
+      })
+      // Bed against Master Bedroom / west wall
+      getText(
+        await handleCreateItem(operations, {
+          asset: 'single-bed',
+          floor: 0,
+          bss: { against: 'Master Bedroom / west wall', align: 'center' },
+        }),
+      )
+
+      const wcBefore = boundsOf(getRoom(operations, 'Master WC'))
+
+      // Move & resize Master Bedroom: 5.0x5.0 -> 6.0x5.5 shifted east by 1.0 m
+      const updatedText = getText(
+        await handleUpdateRoom(operations, {
+          name: 'Master Bedroom',
+          bss: { width: 6.0, depth: 5.5, at: { x: 1.5, z: 2.0 } },
+        }),
+      )
+      expect(updatedText).toContain('Updated "Master Bedroom" on floor 0: 6.0 x 5.5 m')
+      expect(updatedText).toContain(
+        'Cascaded updates: 1 nested room ("Master WC"), 1 door, 1 item.',
+      )
+      expect(updatedText).toContain('0 new warnings.')
+
+      const masterAfter = boundsOf(getRoom(operations, 'Master Bedroom'))
+      const wcAfter = boundsOf(getRoom(operations, 'Master WC'))
+      expect(masterAfter.maxX - masterAfter.minX).toBeCloseTo(6.0, 3)
+      expect(masterAfter.maxZ - masterAfter.minZ).toBeCloseTo(5.5, 3)
+      // Master WC stayed anchored at Master Bedroom's north-east corner
+      expect(wcAfter.maxX).toBeCloseTo(masterAfter.maxX, 3)
+      expect(wcAfter.minZ).toBeCloseTo(masterAfter.minZ, 3)
+      expect(wcAfter.maxX).toBeGreaterThan(wcBefore.maxX + 1.5)
+
+      // Door and Bed remain cleanly attached with 0 warnings
+      const openingsText = getText(await handleListOpenings(operations, {}))
+      expect(openingsText).toContain('Master Bedroom / south door 1')
+      const itemsText = getText(await handleListItems(operations, {}))
+      expect(itemsText).toContain('"against":"Master Bedroom / west wall"')
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
+
+      // Shrink Master Bedroom so Master WC (1.6 x 2.2) no longer fits -> invalid_size & atomic rollback
+      const failShrink = parseError(
+        await handleUpdateRoom(operations, {
+          name: 'Master Bedroom',
+          bss: { width: 1.2, depth: 5.5, at: { x: 1.5, z: 2.0 } },
+        }),
+      )
+      expect(failShrink.code).toBe('invalid_size')
+
+      // All original geometry is intact after rollback
+      const masterRollback = boundsOf(getRoom(operations, 'Master Bedroom'))
+      expect(masterRollback.maxX - masterRollback.minX).toBeCloseTo(6.0, 3)
+      expect(boundsOf(getRoom(operations, 'Master WC'))).toEqual(wcAfter)
+      expect(getText(await handleCheckDesign(operations, {}))).toBe(
+        'Design check passed: 0 warnings.',
+      )
     })
   })
 

@@ -27,7 +27,7 @@ import {
 } from '../../helpers/units'
 import { getStairBounds, isLightWellNode, normalizeCornerAlign } from '../cross-floor/placement'
 import { getFloorLabel } from '../floors/helpers'
-import { type OpeningSide, roomEdgeSpan } from '../openings/bss'
+import { type OpeningAlign, type OpeningSide, roomEdgeSpan } from '../openings/bss'
 import { isPlainObject, type LotBounds, polygonBounds, type Rect2D } from '../rooms/bss'
 
 export const ITEM_FACINGS = ['north', 'south', 'east', 'west'] as const
@@ -1214,8 +1214,16 @@ export function resolveItemPlacement(params: {
     const side = validated.againstParsed.side
     bss.against = `${room.name} / ${side} wall`
 
-    const edge = roomEdgeSpan(room, side)
     const align: ItemAlign = bss.align ?? 'center'
+    const edgeAlign: OpeningAlign | undefined =
+      align === 'center' ||
+      align === 'north' ||
+      align === 'south' ||
+      align === 'east' ||
+      align === 'west'
+        ? align
+        : undefined
+    const edge = roomEdgeSpan(room, side, edgeAlign)
     const isH = side === 'north' || side === 'south'
 
     let spanAlongWall: number
@@ -1302,6 +1310,25 @@ export function resolveItemPlacement(params: {
     const rb = polygonBounds(room.polygon)
     const align: ItemAlign = bss.align ?? 'center'
     const { x, z } = alignWithinRect(rb, spanX, spanZ, align, gap)
+
+    if (room.polygon.length >= 3) {
+      const roomPoly = [
+        {
+          outer: room.polygon as [number, number][],
+          holes: (room.holes as [number, number][][]) ?? [],
+        },
+      ]
+      if (!containsPoint(roomPoly, [x, z])) {
+        return {
+          ok: false,
+          error: toolError(
+            'invalid_placement',
+            `Placement for "${asset.name}" with align "${align}" falls outside "${room.name}"'s remaining floor area (or inside a nested room/hole).`,
+            `Choose another align (e.g. "west", "east", "south-west"), use "against: \\"${room.name} / <side> wall\\"", or place with at: { x, z }.`,
+          ),
+        }
+      }
+    }
 
     if (ceilingAttached) {
       const ceiling = findCeilingCoveringRoomOrPoint(nodes, targetFloor.id, room, [x, z])

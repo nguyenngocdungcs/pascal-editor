@@ -1,5 +1,5 @@
 import type { McpServer } from '@modelcontextprotocol/server'
-import { containsPoint, stairFootprintAABB } from '@pascal-app/core'
+import { containsPoint, polygonInteriorPoint, stairFootprintAABB } from '@pascal-app/core'
 import {
   type AnyNode,
   type DoorNode,
@@ -73,6 +73,7 @@ function rasterizePolygonOnGrid(
   cols: number,
   rows: number,
   protectedGlyphs?: ReadonlySet<string>,
+  holes: readonly (readonly [number, number][])[] = [],
 ): void {
   if (polygon.length < 3) return
   const b = polygonBounds(polygon)
@@ -81,7 +82,8 @@ function rasterizePolygonOnGrid(
   const minRow = clamp(Math.floor((b.minZ - lotBounds.minZ) / VIEW_PLAN_CELL_SIZE_M), 0, rows - 1)
   const maxRow = clamp(Math.floor((b.maxZ - lotBounds.minZ) / VIEW_PLAN_CELL_SIZE_M), 0, rows - 1)
   const ring = polygon.map(([x, z]): [number, number] => [x, z])
-  const poly = [{ outer: ring, holes: [] }]
+  const holeRings = holes.map((h) => h.map(([x, z]): [number, number] => [x, z]))
+  const poly = [{ outer: ring, holes: holeRings }]
   let marked = false
   for (let r = minRow; r <= maxRow; r++) {
     const cz = lotBounds.minZ + (r + 0.5) * VIEW_PLAN_CELL_SIZE_M
@@ -96,8 +98,10 @@ function rasterizePolygonOnGrid(
     }
   }
   if (!marked) {
-    const cx = (b.minX + b.maxX) / 2
-    const cz = (b.minZ + b.maxZ) / 2
+    const [cx, cz] =
+      holeRings.length > 0 || ring.length > 4
+        ? polygonInteriorPoint({ polygon: ring, holes: holeRings })
+        : [(b.minX + b.maxX) / 2, (b.minZ + b.maxZ) / 2]
     if (
       cx >= lotBounds.minX &&
       cx <= lotBounds.maxX &&
@@ -589,8 +593,13 @@ export async function handleViewPlan(
       `- ${code}: ${room.name} (${formatNumber(width)} x ${formatNumber(depth)} m, ${formatNumber(area)} m²${tagSuffix})`,
     )
 
-    const cx = (bounds.minX + bounds.maxX) / 2
-    const cz = (bounds.minZ + bounds.maxZ) / 2
+    const [cx, cz] =
+      room.polygon.length >= 3 && (room.polygon.length > 4 || (room.holes?.length ?? 0) > 0)
+        ? polygonInteriorPoint({
+            polygon: room.polygon as [number, number][],
+            holes: (room.holes ?? []) as [number, number][][],
+          })
+        : [(bounds.minX + bounds.maxX) / 2, (bounds.minZ + bounds.maxZ) / 2]
     if (cx < lotBounds.minX || cx > lotBounds.maxX || cz < lotBounds.minZ || cz > lotBounds.maxZ) {
       return
     }

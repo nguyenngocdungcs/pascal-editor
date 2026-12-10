@@ -1,7 +1,11 @@
 import {
+  area,
+  containsPoint,
+  difference,
   planWallDivisions,
   planWallInsertion,
   planWallMerge,
+  polygonInteriorPoint,
   setRoomFloorConstruction,
   type WallTopologyChanges,
 } from '@pascal-app/core'
@@ -9,7 +13,6 @@ import {
   type AgentHostRuntime,
   type AgentOperation,
   applyAgentOutcome,
-  polygonArea,
   type SceneChanges,
   writeCollections,
 } from '@pascal-app/core/agent-operations'
@@ -387,20 +390,99 @@ function getLineIntervals(
   return entry.intervals
 }
 
-function edgeForDirection(
-  rect: Rect2D,
-  dir: BssDirection,
-): { axis: Axis; coord: number; min: number; max: number } {
-  switch (dir) {
-    case 'north':
-      return { axis: 'H', coord: rect.minZ, min: rect.minX, max: rect.maxX }
-    case 'south':
-      return { axis: 'H', coord: rect.maxZ, min: rect.minX, max: rect.maxX }
-    case 'west':
-      return { axis: 'V', coord: rect.minX, min: rect.minZ, max: rect.maxZ }
-    case 'east':
-      return { axis: 'V', coord: rect.maxX, min: rect.minZ, max: rect.maxZ }
+export type PolygonEdgeSegment = {
+  axis: Axis
+  coord: number
+  min: number
+  max: number
+  side: BssDirection
+  isHole: boolean
+}
+
+const EDGE_PROBE_EPS = 0.01
+
+/**
+ * Extract axis-aligned boundary segments of a room polygon (and optionally its holes),
+ * tagged with which cardinal side of the room each segment borders.
+ */
+export function extractRoomPolygonEdges(
+  zone: ZoneNode,
+  options: { includeHoles?: boolean } = {},
+): PolygonEdgeSegment[] {
+  if (zone.polygon.length < 3) return []
+  const poly = [
+    {
+      outer: zone.polygon as [number, number][],
+      holes: (zone.holes ?? []) as [number, number][][],
+    },
+  ]
+
+  const grouped = new Map<
+    string,
+    { axis: Axis; coord: number; side: BssDirection; isHole: boolean; intervals: Interval[] }
+  >()
+
+  const scanRing = (ring: readonly [number, number][], isHole: boolean) => {
+    if (ring.length < 3) return
+    for (let i = 0; i < ring.length; i++) {
+      const a = ring[i]!
+      const b = ring[(i + 1) % ring.length]!
+      const seg = classifyAxisSegment(a, b)
+      if (!seg) continue
+
+      let side: BssDirection | null = null
+      if (seg.axis === 'H') {
+        const mx = (seg.min + seg.max) / 2
+        const southIn = containsPoint(poly, [mx, seg.coord + EDGE_PROBE_EPS])
+        const northIn = containsPoint(poly, [mx, seg.coord - EDGE_PROBE_EPS])
+        if (southIn && !northIn) side = 'north'
+        else if (northIn && !southIn) side = 'south'
+      } else {
+        const mz = (seg.min + seg.max) / 2
+        const eastIn = containsPoint(poly, [seg.coord + EDGE_PROBE_EPS, mz])
+        const westIn = containsPoint(poly, [seg.coord - EDGE_PROBE_EPS, mz])
+        if (eastIn && !westIn) side = 'west'
+        else if (westIn && !eastIn) side = 'east'
+      }
+      if (!side) continue
+
+      const key = `${seg.axis}:${Math.round(seg.coord * 100)}:${side}:${isHole ? 1 : 0}`
+      const existing = grouped.get(key)
+      if (existing) {
+        existing.intervals.push([seg.min, seg.max])
+      } else {
+        grouped.set(key, {
+          axis: seg.axis,
+          coord: seg.coord,
+          side,
+          isHole,
+          intervals: [[seg.min, seg.max]],
+        })
+      }
+    }
   }
+
+  scanRing(zone.polygon, false)
+  if (options.includeHoles && zone.holes) {
+    for (const hole of zone.holes) {
+      scanRing(hole, true)
+    }
+  }
+
+  const result: PolygonEdgeSegment[] = []
+  for (const entry of grouped.values()) {
+    for (const [min, max] of mergeIntervals(entry.intervals)) {
+      result.push({
+        axis: entry.axis,
+        coord: entry.coord,
+        min,
+        max,
+        side: entry.side,
+        isHole: entry.isHole,
+      })
+    }
+  }
+  return result
 }
 
 function tryMergeCollinearNeighbors(
@@ -474,23 +556,57 @@ export function syncLevelOpenSides(
     { axis: Axis; coord: number; intervals: [number, number][] }
   >()
 
+  const levelRoomsByName = new Map<string, ZoneNode>(
+    levelRooms.map((r) => [normalizeName(r.name), r]),
+  )
+
   for (const room of levelRooms) {
     if (room.polygon.length < 3) continue
-    const rect = polygonBounds(room.polygon)
+    const outerEdges = extractRoomPolygonEdges(room, { includeHoles: false })
+    const allEdges = extractRoomPolygonEdges(room, { includeHoles: true })
+
     const rawBss = room.metadata?.bss
     if (isPlainObject(rawBss) && Array.isArray(rawBss.open_sides)) {
       for (const rawDir of rawBss.open_sides) {
         if (typeof rawDir !== 'string') continue
         const dir = rawDir.trim().toLowerCase()
         if (dir === 'north' || dir === 'south' || dir === 'east' || dir === 'west') {
-          const edge = edgeForDirection(rect, dir)
-          addLineSegment(desiredOpenMap, edge.axis, edge.coord, edge.min, edge.max)
+          const matching = outerEdges.filter((e) => e.side === dir)
+          if (matching.length === 0) continue
+          const targetCoord =
+            dir === 'north' || dir === 'west'
+              ? Math.min(...matching.map((e) => e.coord))
+              : Math.max(...matching.map((e) => e.coord))
+          for (const edge of matching) {
+            if (Math.abs(edge.coord - targetCoord) <= LINE_MATCH_EPS) {
+              addLineSegment(desiredOpenMap, edge.axis, edge.coord, edge.min, edge.max)
+            }
+          }
+        }
+      }
+    }
+    if (isPlainObject(rawBss) && Array.isArray(rawBss.open_to)) {
+      for (const rawTarget of rawBss.open_to) {
+        if (typeof rawTarget !== 'string') continue
+        const targetRoom = levelRoomsByName.get(normalizeName(rawTarget))
+        if (!targetRoom || targetRoom.id === room.id || targetRoom.polygon.length < 3) continue
+        const targetEdges = extractRoomPolygonEdges(targetRoom, { includeHoles: true })
+        for (const rEdge of allEdges) {
+          for (const tEdge of targetEdges) {
+            if (rEdge.axis !== tEdge.axis || Math.abs(rEdge.coord - tEdge.coord) > LINE_MATCH_EPS) {
+              continue
+            }
+            const lo = Math.max(rEdge.min, tEdge.min)
+            const hi = Math.min(rEdge.max, tEdge.max)
+            if (hi - lo > MIN_WALL_OR_SEP_M) {
+              addLineSegment(desiredOpenMap, rEdge.axis, rEdge.coord, lo, hi)
+            }
+          }
         }
       }
     }
     if (room.hasCeiling !== false) {
-      for (const dir of ['north', 'south', 'west', 'east'] as const) {
-        const edge = edgeForDirection(rect, dir)
+      for (const edge of allEdges) {
         addLineSegment(indoorEdgeMap, edge.axis, edge.coord, edge.min, edge.max)
       }
     }
@@ -849,9 +965,66 @@ export function computeRoomMetrics(zone: ZoneNode): {
   const bounds = polygonBounds(zone.polygon)
   const width = roundToGrid(bounds.maxX - bounds.minX)
   const depth = roundToGrid(bounds.maxZ - bounds.minZ)
-  const rawArea = zone.polygon.length >= 3 ? polygonArea(zone.polygon) : width * depth
-  const area = Number(rawArea.toFixed(2))
-  return { bounds, width, depth, area }
+  const rawArea =
+    zone.polygon.length >= 3
+      ? area([
+          {
+            outer: zone.polygon as [number, number][],
+            holes: (zone.holes ?? []) as [number, number][][],
+          },
+        ])
+      : width * depth
+  const areaVal = Number(rawArea.toFixed(2))
+  return { bounds, width, depth, area: areaVal }
+}
+
+/**
+ * When nesting a child room inside `parentRoom`, ensure `parentRoom.seed` lies
+ * inside the remaining parent area (outside `childPolygon`) so Pascal Core's
+ * reconciler keeps `parentRoom` on the outer/L-shaped/holed face rather than
+ * matching it onto the inner child face.
+ */
+export function ensureParentSeedClearOfChild(
+  operations: SceneOperations,
+  parentRoom: ZoneNode,
+  childPolygon: readonly [number, number][],
+): void {
+  if (parentRoom.polygon.length < 3 || childPolygon.length < 3) return
+  const remaining = difference(
+    [
+      {
+        outer: parentRoom.polygon as [number, number][],
+        holes: (parentRoom.holes ?? []) as [number, number][][],
+      },
+    ],
+    [
+      {
+        outer: childPolygon as [number, number][],
+        holes: [],
+      },
+    ],
+  )
+  if (remaining.length === 0) return
+
+  const currentSeed = parentRoom.seed
+  if (currentSeed && containsPoint(remaining, [currentSeed[0], currentSeed[1]])) {
+    return
+  }
+
+  let bestPiece = remaining[0]!
+  let bestArea = area([bestPiece])
+  for (const piece of remaining.slice(1)) {
+    const pieceArea = area([piece])
+    if (pieceArea > bestArea) {
+      bestArea = pieceArea
+      bestPiece = piece
+    }
+  }
+  const nextSeed = polygonInteriorPoint({
+    polygon: bestPiece.outer,
+    holes: bestPiece.holes,
+  })
+  operations.updateNode(parentRoom.id, { seed: nextSeed })
 }
 
 function rectsMatch(a: Rect2D, b: Rect2D, tolerance = 0.02): boolean {

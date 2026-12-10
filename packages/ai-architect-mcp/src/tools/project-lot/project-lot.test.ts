@@ -207,6 +207,9 @@ describe('Project & Lot MCP tools', () => {
 
       expect(text).toContain('Created project "Nhà phố 5x20m".')
       expect(text).toContain('Lot: 5.0 x 20.0 m (100.0 m²), front edge: lot south edge.')
+      expect(text).toContain(
+        'Usable interior footprint: 4.8 x 19.8 m (0.1 m perimeter wall inset on each side).',
+      )
       expect(text).toContain('Floor 0 ready (height 3.6 m).')
       expect(text).toContain('0 new warnings.')
 
@@ -356,6 +359,9 @@ describe('Project & Lot MCP tools', () => {
       expect(text).toContain('Opened project "Nhà phố 5x20m - 3 tầng".')
       expect(text).toContain('View URL: https://example.com/projects/proj_1')
       expect(text).toContain('Lot: 5.0 x 20.0 m (100.0 m²). Floors: 1. Rooms: 1.')
+      expect(text).toContain(
+        'Usable interior footprint: 4.8 x 19.8 m (0.1 m perimeter wall inset on each side).',
+      )
       expect(text).toContain('Call view_plan or list_rooms to inspect the current layout.')
       expect(operations.getActiveScene()?.name).toBe('Nhà phố 5x20m - 3 tầng')
     })
@@ -425,6 +431,9 @@ describe('Project & Lot MCP tools', () => {
         'Front edge: lot south edge. Defaults applied: frontEdge = south, northRotation = 0.',
       )
       expect(text).toContain('Usable interior width (with 0.2 m exterior walls): 4.85 m.')
+      expect(text).toContain(
+        'Usable interior footprint: 4.85 x 19.75 m (0.1 m perimeter wall inset on each side).',
+      )
       expect(text).toContain('0 new warnings.')
 
       const site = operations.findNodes({ type: 'site' })[0] as SiteNode

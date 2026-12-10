@@ -29,7 +29,7 @@ import {
   resolveCrossFloorAnchor,
   resolveCrossFloorRect,
   validateCommonAnchorAndAlign,
-} from './placement'
+} from './anchor'
 
 export const STAIR_LAYOUTS = ['straight', 'l', 'u'] as const
 export type StairLayout = (typeof STAIR_LAYOUTS)[number]

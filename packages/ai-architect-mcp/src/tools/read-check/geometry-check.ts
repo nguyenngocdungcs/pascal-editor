@@ -21,6 +21,7 @@ import {
 } from '@pascal-app/core/schema'
 import { stairSegmentFootprints } from '@pascal-app/core/stair-footprint'
 import type { SceneOperations } from '@pascal-app/mcp'
+import { normalizeName } from '../../helpers/names'
 import { getSiteNode } from '../../helpers/scene'
 import { DEFAULT_INTERIOR_WALL_THICKNESS_M, formatNumber } from '../../helpers/units'
 import { isLightWellNode } from '../cross-floor/placement'
@@ -277,11 +278,15 @@ export function checkDesignGeometry(
     // an auto-generated room so the two named rooms' polygons no longer directly intersect.
     if (lotBounds) {
       const bssRects = new Map<string, [number, number][]>()
+      const nestedParentByRoomId = new Map<string, string>()
       for (const room of floorRooms) {
         const rawBss = room.metadata?.bss
         if (!isPlainObject(rawBss)) continue
         const validated = validateAndNormalizeBss(rawBss)
         if (!validated.ok) continue
+        if (validated.bss.in) {
+          nestedParentByRoomId.set(room.id, normalizeName(validated.bss.in))
+        }
         const resolved = resolveBssRect(validated.bss, {
           lotBounds,
           targetFloor: floor,
@@ -299,6 +304,12 @@ export function checkDesignGeometry(
           const a = floorRooms[i]!
           const b = floorRooms[j]!
           if (a.hostZoneId === b.id || b.hostZoneId === a.id) continue
+          if (
+            nestedParentByRoomId.get(a.id) === normalizeName(b.name) ||
+            nestedParentByRoomId.get(b.id) === normalizeName(a.name)
+          ) {
+            continue
+          }
           const pairKey = [a.id, b.id].sort().join(':')
           if (reportedPairs.has(pairKey)) continue
           const polyA = bssRects.get(a.id)

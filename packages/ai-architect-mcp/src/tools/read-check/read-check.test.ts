@@ -1071,6 +1071,31 @@ describe('Read & Check MCP tools (Group 8 v1)', () => {
       )
       expect(report).not.toContain('[open_wall]')
     })
+
+    it('view_plan places parent room code outside center hole and reports true remaining area', async () => {
+      await handleCreateProject(operations, {
+        name: 'Holed Plan House',
+        lot: { width: 6, depth: 10 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Living & Kitchen',
+        bss: { width: 'full', depth: 6.0, from: 'lot south edge', gap: 1.0 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Elevator Shaft',
+        bss: { in: 'Living & Kitchen', width: 2.0, depth: 2.0, align: 'center' },
+      })
+
+      const plan = getText(await handleViewPlan(operations, { floor: 0 }))
+      assertNoInternalTerminology(plan)
+      // True remaining area: 5.8 * 6.0 - 2.0 * 2.0 = 34.8 - 4.0 = 30.8 m²
+      expect(plan).toContain('Living & Kitchen (5.8 x 6.0 m, 30.8 m²)')
+      expect(plan).toContain('Elevator Shaft (2.0 x 2.0 m, 4.0 m²)')
+
+      // Both R1 and R2 appear distinctly in the ASCII grid (R1 was NOT overwritten by R2 in center hole)
+      expect(plan).toContain('R1')
+      expect(plan).toContain('R2')
+    })
   })
 
   describe('MCP protocol integration', () => {

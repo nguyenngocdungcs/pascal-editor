@@ -21,6 +21,7 @@ import {
   roundToGrid,
 } from '../../helpers/units'
 import { isPlainObject, polygonBounds } from '../rooms/bss'
+import { extractRoomPolygonEdges } from '../rooms/helpers'
 
 export const OpeningKindSchema = z.enum(['door', 'window'])
 export type OpeningKind = z.infer<typeof OpeningKindSchema>
@@ -576,7 +577,31 @@ export function validateAndNormalizeOpeningBss(
 export function roomEdgeSpan(
   zone: ZoneNode,
   side: OpeningSide,
+  align?: OpeningAlign,
 ): { axis: 'H' | 'V'; coord: number; min: number; max: number } {
+  const edges = extractRoomPolygonEdges(zone, { includeHoles: false }).filter(
+    (e) => e.side === side,
+  )
+  if (edges.length > 0) {
+    const targetCoord =
+      side === 'north' || side === 'west'
+        ? Math.min(...edges.map((e) => e.coord))
+        : Math.max(...edges.map((e) => e.coord))
+    const outermost = edges.filter((e) => Math.abs(e.coord - targetCoord) <= 1e-2)
+    const pool = outermost.length > 0 ? outermost : edges
+    let chosen = pool[0]!
+    if (pool.length > 1) {
+      if (align === 'west' || align === 'north') {
+        chosen = [...pool].sort((a, b) => a.min - b.min)[0]!
+      } else if (align === 'east' || align === 'south') {
+        chosen = [...pool].sort((a, b) => b.max - a.max)[0]!
+      } else {
+        chosen = [...pool].sort((a, b) => b.max - b.min - (a.max - a.min) || a.min - b.min)[0]!
+      }
+    }
+    return { axis: chosen.axis, coord: chosen.coord, min: chosen.min, max: chosen.max }
+  }
+
   const b = polygonBounds(zone.polygon)
   switch (side) {
     case 'north':
@@ -658,15 +683,16 @@ export function inferRoomAndSideForWallOpening(
 
   for (const room of floorRooms) {
     if (room.polygon.length < 3) continue
-    for (const side of sides) {
-      const edge = roomEdgeSpan(room, side)
+    const polyEdges = extractRoomPolygonEdges(room, { includeHoles: true })
+    for (const edge of polyEdges) {
+      if (!sides.includes(edge.side)) continue
       if (Math.abs(edge.coord - wallCoord) > 0.02) continue
       const wMin = Math.min(wall.start[axis === 'H' ? 0 : 1], wall.end[axis === 'H' ? 0 : 1])
       const wMax = Math.max(wall.start[axis === 'H' ? 0 : 1], wall.end[axis === 'H' ? 0 : 1])
       const overlapsWall = wMax > edge.min + 1e-2 && wMin < edge.max - 1e-2
       if (!overlapsWall) continue
       const exactPoint = openingCoord >= edge.min - 0.02 && openingCoord <= edge.max + 0.02
-      candidates.push({ room, side, exactPoint })
+      candidates.push({ room, side: edge.side, exactPoint })
     }
   }
 
@@ -720,7 +746,7 @@ export function reconcileOpeningBss(
     const refKey = normalizeName(parsed.value.roomName)
     const matchedRoom = floorRooms.find((r) => normalizeName(r.name) === refKey)
     if (matchedRoom) {
-      const edge = roomEdgeSpan(matchedRoom, parsed.value.side)
+      const edge = roomEdgeSpan(matchedRoom, parsed.value.side, parsed.value.bss.align)
       const wallAxis = Math.abs(wall.start[1] - wall.end[1]) <= 1e-2 ? 'H' : 'V'
       const wallCoord =
         wallAxis === 'H' ? (wall.start[1] + wall.end[1]) / 2 : (wall.start[0] + wall.end[0]) / 2
@@ -758,7 +784,7 @@ export function reconcileOpeningBss(
 
   if (parsed?.ok && chosenRoom && chosenSide) {
     const bss = parsed.value.bss
-    const edge = roomEdgeSpan(chosenRoom, chosenSide)
+    const edge = roomEdgeSpan(chosenRoom, chosenSide, bss.align)
     const expectedCoord = computeOpeningTargetCoord(
       edge.min,
       edge.max,

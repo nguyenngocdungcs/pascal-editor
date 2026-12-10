@@ -5,6 +5,7 @@ import { type ToolResult, toolError, toolSuccess } from '../../helpers/errors'
 import { findClosestNames, normalizeName } from '../../helpers/names'
 import { readLotSummary, readProjectCounts } from '../../helpers/scene'
 import { formatNumber } from '../../helpers/units'
+import { computeLotBounds } from '../rooms/bss'
 
 const SEARCH_LIMIT = 1000
 
@@ -129,6 +130,14 @@ export async function handleOpenProject(
     lines.push(`View URL: ${viewUrl}`)
   }
   lines.push(`${lotPart} Floors: ${floors}. Rooms: ${rooms}.`)
+  if (lot) {
+    const lotBounds = computeLotBounds(lot.width, lot.depth)
+    const usableW = Number((lotBounds.innerMaxX - lotBounds.innerMinX).toFixed(2))
+    const usableD = Number((lotBounds.innerMaxZ - lotBounds.innerMinZ).toFixed(2))
+    lines.push(
+      `Usable interior footprint: ${formatNumber(usableW)} x ${formatNumber(usableD)} m (0.1 m perimeter wall inset on each side).`,
+    )
+  }
   if (matches.length > 1) {
     lines.push(
       `Note: Found ${matches.length} projects with this name; opened the most recently updated one.`,

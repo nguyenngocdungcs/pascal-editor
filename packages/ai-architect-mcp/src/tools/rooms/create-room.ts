@@ -30,6 +30,7 @@ import {
 } from './bss'
 import {
   applyAgentOp,
+  ensureParentSeedClearOfChild,
   findRoomByName,
   getAllProjectRooms,
   readLotBoundsForRooms,
@@ -141,6 +142,15 @@ export async function handleCreateRoom(
       }
     } else {
       runScopedHistoryStep(operations, () => {
+        if (bss.in) {
+          const parentRoom = findRoomByName(
+            getAllProjectRooms(operations).filter((r) => r.parentId === targetFloor.id),
+            bss.in,
+          )
+          if (parentRoom) {
+            ensureParentSeedClearOfChild(operations, parentRoom, polygon)
+          }
+        }
         const res = applyAgentOp(
           operations,
           createRoom,
@@ -224,7 +234,7 @@ export function registerCreateRoomTool(server: McpServer, operations: SceneOpera
     {
       title: 'Create room',
       description:
-        'Create a rectangular room (or mezzanine / outdoor area) on a floor using a BSS (Building Style Sheet) specification.',
+        'Create a rectangular room (or mezzanine / outdoor area) on a floor using a BSS (Building Style Sheet) specification. Supports top-down nesting via bss.in: "<room>" (place an outer room first named after its remaining main space such as "Living & Kitchen" or "Master Bedroom", then nest child rooms like WCs or shafts inside it). Lot perimeter walls have a 0.1 m inset on each side (width/depth: "full" automatically uses the usable interior footprint on the lot, or the parent room bounds when "in" is used).',
       inputSchema: z.object({
         name: z
           .string()
@@ -234,7 +244,7 @@ export function registerCreateRoomTool(server: McpServer, operations: SceneOpera
           .optional()
           .describe('Target floor index (0, 1, ...) or "roof". Defaults to 0.'),
         bss: BssInputSchema.describe(
-          'Building Style Sheet object specifying width, depth, placement anchor (north_of/south_of/east_of/west_of, from, above, or at), optional gap, align, outdoor, open_sides, mezzanine, and host_room.',
+          'Building Style Sheet object specifying width, depth, placement anchor (in, north_of/south_of/east_of/west_of, from, above, or at), optional gap, align, outdoor, open_sides, open_to, mezzanine, and host_room.',
         ),
       }),
     },

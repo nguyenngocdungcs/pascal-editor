@@ -788,6 +788,58 @@ describe('Opening MCP tools (Group 4)', () => {
       expect(listed).toContain('"on":"Living Room / east"')
       expect(listed).not.toContain('Front Room')
     })
+
+    it('places openings on an L-shaped room actual side without landing on nested child room walls', async () => {
+      await handleCreateProject(operations, {
+        name: 'L-Shape Openings',
+        lot: { width: 6, depth: 12 },
+      })
+      // Master Bedroom: 5.8 x 5.0 m (x [-2.9..2.9])
+      await handleCreateRoom(operations, {
+        name: 'Master Bedroom',
+        bss: { width: 'full', depth: 5.0, from: 'lot north edge' },
+      })
+      // Nested Master WC in north-east corner: 2.0 x 2.0 m (x [0.9..2.9])
+      // Remaining north wall of Master Bedroom spans x [-2.9..0.9] (3.8 m)
+      await handleCreateRoom(operations, {
+        name: 'Master WC',
+        bss: { in: 'Master Bedroom', width: 2.0, depth: 2.0, align: 'north-east' },
+      })
+
+      // Place window on Master Bedroom / north aligned east (should sit inside [-2.9..0.9], NOT [0.9..2.9] of Master WC!)
+      const winText = getText(
+        await handleCreateOpening(operations, {
+          kind: 'window',
+          bss: { on: 'Master Bedroom / north', width: 1.2, align: 'east', offset: 0.2 },
+        }),
+      )
+      expect(winText).toContain('Master Bedroom / north window 1')
+
+      const win = (operations.findNodes({ type: 'window' }) as WindowNode[])[0]!
+      const hostWall = operations.getNode(win.parentId as AnyNodeId) as WallNode
+      const wallMinX = Math.min(hostWall.start[0], hostWall.end[0])
+      const wallMaxX = Math.max(hostWall.start[0], hostWall.end[0])
+      expect(wallMinX).toBeCloseTo(-2.9, 3)
+      expect(wallMaxX).toBeCloseTo(0.9, 3)
+
+      const wallLen = Math.hypot(
+        hostWall.end[0] - hostWall.start[0],
+        hostWall.end[1] - hostWall.start[1],
+      )
+      const worldX =
+        hostWall.start[0] + ((hostWall.end[0] - hostWall.start[0]) * win.position[0]) / wallLen
+      // Expected east-aligned coord along [-2.9..0.9]: 0.9 - 0.2 - 1.2/2 = 0.1
+      expect(worldX).toBeCloseTo(0.1, 3)
+
+      // Opening wider than remaining 3.8 m north edge is rejected with wall_too_short
+      const tooWide = parseError(
+        await handleCreateOpening(operations, {
+          kind: 'window',
+          bss: { on: 'Master Bedroom / north', width: 4.5 },
+        }),
+      )
+      expect(tooWide.code).toBe('wall_too_short')
+    })
   })
 
   describe('MCP protocol integration', () => {

@@ -10,6 +10,7 @@ import {
   LOT_MAX_M,
   LOT_MIN_M,
 } from '../../helpers/units'
+import { computeLotBounds } from '../rooms/bss'
 
 const MAX_PROJECT_NAME_LENGTH = 200
 
@@ -104,11 +105,15 @@ export async function handleCreateProject(
   const viewUrl = saved.editorUrl ?? saved.url ?? status.editorUrl ?? status.url
 
   if (lotResult) {
+    const lotBounds = computeLotBounds(lotResult.width, lotResult.depth)
+    const usableW = Number((lotBounds.innerMaxX - lotBounds.innerMinX).toFixed(2))
+    const usableD = Number((lotBounds.innerMaxZ - lotBounds.innerMinZ).toFixed(2))
     return toolSuccess(
       [
         `Created project "${status.name}".`,
         `View URL: ${viewUrl}`,
         `Lot: ${formatNumber(lotResult.width)} x ${formatNumber(lotResult.depth)} m (${formatNumber(lotResult.area)} m²), front edge: lot south edge.`,
+        `Usable interior footprint: ${formatNumber(usableW)} x ${formatNumber(usableD)} m (0.1 m perimeter wall inset on each side).`,
         `Floor 0 ready (height ${formatNumber(floor0Height)} m).`,
         formatWarningsLine(lotResult.warningCount),
       ].join('\n'),

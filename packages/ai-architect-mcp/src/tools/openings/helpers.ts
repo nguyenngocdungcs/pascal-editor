@@ -1,4 +1,6 @@
 import { doorPositionForFacing } from '@pascal-app/core'
+import { addWallOpening } from '@pascal-app/core/agent-operations'
+import { isAgentRefusal } from '@pascal-app/core/agent-tools'
 import {
   clampDoorToWall,
   clampWindowToWall,
@@ -23,7 +25,12 @@ import { type ToolErrorResult, toolError } from '../../helpers/errors'
 import { findClosestNames, normalizeName } from '../../helpers/names'
 import { DEFAULT_WINDOW_SILL_M, formatNumber } from '../../helpers/units'
 import { isPlainObject } from '../rooms/bss'
-import { findRoomByName, getAllProjectRooms, unknownRoomError } from '../rooms/helpers'
+import {
+  applyAgentOp,
+  findRoomByName,
+  getAllProjectRooms,
+  unknownRoomError,
+} from '../rooms/helpers'
 import {
   computeOpeningTargetCoord,
   type DoorType,
@@ -33,6 +40,7 @@ import {
   type OpeningSide,
   parseOpeningOnString,
   roomEdgeSpan,
+  validateAndNormalizeOpeningBss,
   type WindowType,
 } from './bss'
 
@@ -151,7 +159,7 @@ export function resolveOpeningTargetWall(
     return { ok: false, error: unknownRoomError(allRooms, roomNameQuery) }
   }
 
-  const edge = roomEdgeSpan(room, side)
+  const edge = roomEdgeSpan(room, side, align)
   const targetCoord = computeOpeningTargetCoord(edge.min, edge.max, width, align, offset)
   const levelWalls = operations.findNodes({
     type: 'wall',
@@ -189,12 +197,15 @@ export function resolveOpeningTargetWall(
     (s) => targetCoord >= s.min - AXIS_EPS && targetCoord <= s.max + AXIS_EPS,
   )
 
+  const segmentOverlapLength = (s: CollinearSegment): number =>
+    Math.min(s.max, edge.max) - Math.max(s.min, edge.min)
+
   let chosen: CollinearSegment | undefined
   if (containing.length > 0) {
     // Prefer a segment long enough to host the opening if multiple touch at targetCoord
     chosen =
-      containing.find((s) => s.length >= width - 1e-4) ??
-      containing.sort((a, b) => b.length - a.length)[0]
+      containing.find((s) => segmentOverlapLength(s) >= width - 1e-4) ??
+      containing.sort((a, b) => segmentOverlapLength(b) - segmentOverlapLength(a))[0]
   } else {
     // Check whether targetCoord falls on an open_sides SeparatorNode
     const levelSeps = operations.findNodes({
@@ -245,13 +256,14 @@ export function resolveOpeningTargetWall(
     }
   }
 
-  if (chosen.length < width - 1e-4) {
+  const effectiveLength = segmentOverlapLength(chosen)
+  if (effectiveLength < width - 1e-4) {
     return {
       ok: false,
       error: toolError(
         'wall_too_short',
-        `${room.name} / ${side} wall is ${formatNumber(Number(chosen.length.toFixed(2)))} m long, too short for a ${formatNumber(width)} m ${kind}.`,
-        `Reduce width to at most ${formatNumber(Number(chosen.length.toFixed(2)))} m.`,
+        `${room.name} / ${side} wall is ${formatNumber(Number(effectiveLength.toFixed(2)))} m long, too short for a ${formatNumber(width)} m ${kind}.`,
+        `Reduce width to at most ${formatNumber(Number(effectiveLength.toFixed(2)))} m.`,
       ),
     }
   }
@@ -460,4 +472,138 @@ export function syncRenamedRoomInOpenings(
     }
   }
   return updatedCount
+}
+
+export type OpeningRelocateSnapshot = {
+  id: AnyNodeId
+  kind: OpeningKind
+  name?: string
+  bss: OpeningBssObject | Record<string, unknown>
+}
+
+/**
+ * Re-resolve and relocate (or recreate if its old wall was replaced) an opening from its stored `bss`.
+ * Must be called inside a transaction with `previousGraph` rollback in the caller.
+ */
+export function relocateOpeningFromBss(params: {
+  operations: SceneOperations
+  snapshot: OpeningRelocateSnapshot
+}): { ok: true; openingId: AnyNodeId } | { ok: false; error: ToolErrorResult } {
+  const { operations, snapshot } = params
+  const validated = validateAndNormalizeOpeningBss(snapshot.bss, snapshot.kind)
+  if (!validated.ok) return validated
+
+  const { bss, roomName, side } = validated.value
+  const resolvedWall = resolveOpeningTargetWall(
+    operations,
+    roomName,
+    side,
+    bss.width,
+    bss.align,
+    bss.offset,
+    snapshot.kind,
+  )
+  if (!resolvedWall.ok) return resolvedWall
+
+  const { room, wall, wallLength, t } = resolvedWall.value
+  const normalizedBss: OpeningBssObject = {
+    ...bss,
+    on: `${room.name} / ${side}`,
+  }
+
+  const existing = operations.getNode(snapshot.id) as OpeningNode | undefined
+  const allOpenings = getAllOpenings(operations)
+  const prefix = normalizeName(`${room.name} / ${side} ${snapshot.kind} `)
+  const oldName = existing?.name ?? snapshot.name ?? ''
+  const sameEdgeName = oldName.length > 0 && normalizeName(oldName).startsWith(prefix)
+  const nextName = sameEdgeName
+    ? oldName
+    : generateOpeningName(allOpenings, room.name, side, snapshot.kind, snapshot.id)
+
+  const currentWallId = existing ? (existing.parentId ?? existing.wallId) : undefined
+  if (existing && currentWallId === wall.id) {
+    const computedPatch = computeInPlaceOpeningUpdatePatch({
+      operations,
+      opening: existing,
+      wall,
+      wallLength,
+      t,
+      nextName,
+      bss: normalizedBss,
+    })
+    if (!computedPatch.ok) return computedPatch
+    operations.updateNode(existing.id, computedPatch.patch)
+    return { ok: true, openingId: existing.id }
+  }
+
+  if (existing) {
+    operations.deleteNode(existing.id, true)
+  }
+
+  try {
+    const res = applyAgentOp(
+      operations,
+      addWallOpening,
+      buildAddWallOpeningInput({
+        kind: snapshot.kind,
+        name: nextName,
+        wallId: wall.id,
+        t,
+        bss: normalizedBss,
+      }),
+      room.parentId,
+    )
+    const createdId = (snapshot.kind === 'door' ? res.doorId : res.windowId) as
+      | AnyNodeId
+      | undefined
+    if (!createdId) {
+      return {
+        ok: false,
+        error: toolError(
+          'invalid_placement',
+          `Could not place ${snapshot.kind} on ${room.name} / ${side} wall.`,
+          'Adjust opening dimensions or placement and try again.',
+        ),
+      }
+    }
+    const created = operations.getNode(createdId) as OpeningNode | null
+    operations.updateNode(createdId, {
+      name: nextName,
+      metadata: { ...(created?.metadata ?? {}), bss: normalizedBss },
+    })
+    return { ok: true, openingId: createdId }
+  } catch (error) {
+    if (isAgentRefusal(error)) {
+      const wallLabel = `${room.name} / ${side} wall`
+      if (error.code === 'wall_too_short') {
+        return {
+          ok: false,
+          error: toolError(
+            'wall_too_short',
+            `${wallLabel} is too short for a ${formatNumber(normalizedBss.width)} m ${snapshot.kind}.`,
+            'Reduce opening width to fit the wall.',
+          ),
+        }
+      }
+      if (error.code === 'wall_too_low') {
+        return {
+          ok: false,
+          error: toolError(
+            'invalid_size',
+            `${snapshot.kind === 'door' ? 'Door' : 'Window'} height (${formatNumber(normalizedBss.height)} m) exceeds the height of ${wallLabel}.`,
+            'Reduce opening height or raise the floor height with update_floor.',
+          ),
+        }
+      }
+      return {
+        ok: false,
+        error: toolError(
+          'invalid_placement',
+          `Could not place ${snapshot.kind} on ${wallLabel}.`,
+          'Adjust opening dimensions or placement and try again.',
+        ),
+      }
+    }
+    throw error
+  }
 }

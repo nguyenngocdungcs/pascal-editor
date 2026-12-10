@@ -14,7 +14,7 @@ import {
   resolveCrossFloorRect,
   validateCommonAnchorAndAlign,
   validateResolvedRectMinSize,
-} from './placement'
+} from './anchor'
 
 export type LightWellSize = number | 'full'
 

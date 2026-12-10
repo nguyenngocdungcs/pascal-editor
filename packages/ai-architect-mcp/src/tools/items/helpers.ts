@@ -2,6 +2,7 @@ import { containsPoint } from '@pascal-app/core'
 import {
   type AgentHostRuntime,
   applyAgentOutcome,
+  type CatalogAsset,
   placeItems,
   wallResolvedHeight,
   writeCollections,
@@ -22,14 +23,16 @@ import { findClosestNames, normalizeName } from '../../helpers/names'
 import { formatNumber, ROOM_MAX_NAME_LENGTH } from '../../helpers/units'
 import { getAllNamedEntities } from '../cross-floor/placement'
 import { getFloorLabel } from '../floors/helpers'
-import { isPlainObject, polygonBounds } from '../rooms/bss'
+import { isPlainObject, type LotBounds, polygonBounds } from '../rooms/bss'
 import {
   ITEM_REF_KEYS,
   type ItemBssObject,
   inferWallItemRoomAndSide,
   type PlaceItemEntry,
   parseItemAgainstString,
+  resolveItemPlacement,
   resolveItemPlanAabbInLevel,
+  validateAndNormalizeItemBss,
   yawToFacing,
 } from './bss'
 import { findCatalogAsset, ITEM_CATALOG_ITEMS } from './catalog'
@@ -468,4 +471,68 @@ export function syncRenamedEntityInItemBss(
     }
   }
   return updatedCount
+}
+
+export type ItemRelocateSnapshot = {
+  id: AnyNodeId
+  name: string
+  asset: CatalogAsset
+  floorId: string
+  bss: ItemBssObject | Record<string, unknown>
+}
+
+/**
+ * Re-resolve and relocate (or recreate) an `ItemNode` from its stored `metadata.bss`.
+ * Must be called inside a transaction with `previousGraph` rollback in the caller.
+ */
+export function relocateItemFromBss(params: {
+  operations: SceneOperations
+  snapshot: ItemRelocateSnapshot
+  orderedFloors: readonly LevelNode[]
+  lotBounds: LotBounds
+}): { ok: true; itemId?: AnyNodeId; skipped?: boolean } | { ok: false; error: ToolErrorResult } {
+  const { operations, snapshot, orderedFloors, lotBounds } = params
+  const targetFloor = orderedFloors.find((f) => f.id === snapshot.floorId)
+  if (!targetFloor) {
+    return { ok: true, skipped: true }
+  }
+
+  const asset: CatalogAsset = findCatalogAsset(snapshot.asset.id) ?? { ...snapshot.asset }
+  const validated = validateAndNormalizeItemBss(snapshot.bss, asset)
+  if (!validated.ok) {
+    return { ok: true, skipped: true }
+  }
+  if (validated.value.anchorKind === 'at') {
+    return { ok: true, skipped: true }
+  }
+
+  const existing = operations.getNode(snapshot.id)
+  if (existing) {
+    operations.deleteNode(snapshot.id, true)
+  }
+
+  const resolved = resolveItemPlacement({
+    validated: validated.value,
+    asset,
+    targetFloor,
+    orderedFloors,
+    nodes: operations.getNodes(),
+    lotBounds,
+  })
+  if (!resolved.ok) return resolved
+
+  const placed = placeItemViaCore({
+    operations,
+    targetFloor,
+    entry: resolved.value.entry,
+    itemName: snapshot.name,
+  })
+  if (!placed.ok) return placed
+
+  const newNode = operations.getNode(placed.itemId) as ItemNode | null
+  operations.updateNode(placed.itemId, {
+    name: snapshot.name,
+    metadata: { ...(newNode?.metadata ?? {}), bss: resolved.value.bss },
+  })
+  return { ok: true, itemId: placed.itemId }
 }

@@ -16,7 +16,9 @@ import {
   applyAgentOp,
   findRoomByName,
   getAllProjectRooms,
+  readLotBoundsForRooms,
   runScopedHistoryStep,
+  syncLevelOpenSides,
   unknownRoomError,
 } from './helpers'
 
@@ -56,6 +58,9 @@ export async function handleRemoveRoom(
       const conflicts = res.conflicts as Array<{ code: string; message: string }> | undefined
       if (conflicts && conflicts.length > 0) {
         return { ok: false as const, conflict: conflicts[0]! }
+      }
+      if (targetFloor) {
+        syncLevelOpenSides(operations, targetFloor.id, readLotBoundsForRooms(operations))
       }
       return { ok: true as const }
     })

@@ -23,7 +23,17 @@ export const BssFromEdgeSchema = z.enum([
 ])
 export type BssFromEdge = z.infer<typeof BssFromEdgeSchema>
 
-export const BssAlignSchema = z.enum(['west', 'east', 'north', 'south', 'center'])
+export const BssAlignSchema = z.enum([
+  'west',
+  'east',
+  'north',
+  'south',
+  'center',
+  'north-west',
+  'north-east',
+  'south-west',
+  'south-east',
+])
 export type BssAlign = z.infer<typeof BssAlignSchema>
 
 export const BssAtSchema = z
@@ -41,6 +51,7 @@ export const BssSchema = z
   .object({
     width: BssSizeSchema.optional(),
     depth: BssSizeSchema.optional(),
+    in: z.string().min(1).optional(),
     north_of: z.string().min(1).optional(),
     south_of: z.string().min(1).optional(),
     east_of: z.string().min(1).optional(),
@@ -52,6 +63,7 @@ export const BssSchema = z
     align: BssAlignSchema.optional(),
     outdoor: z.boolean().optional(),
     open_sides: z.array(BssDirectionSchema).optional(),
+    open_to: z.array(z.string().min(1)).optional(),
     mezzanine: z.boolean().optional(),
     host_room: z.string().min(1).optional(),
   })
@@ -69,11 +81,21 @@ export const BssInputSchema = z
     width: z
       .union([z.number(), z.literal('full')])
       .optional()
-      .describe('East-west width in meters (>= 0.6) or "full" for usable lot width.'),
+      .describe(
+        'East-west width in meters (>= 0.6) or "full" for usable lot width (or parent room width when using "in").',
+      ),
     depth: z
       .union([z.number(), z.literal('full')])
       .optional()
-      .describe('North-south depth in meters (>= 0.6) or "full" for remaining lot depth.'),
+      .describe(
+        'North-south depth in meters (>= 0.6) or "full" for usable lot depth (or parent room depth when using "in").',
+      ),
+    in: z
+      .string()
+      .optional()
+      .describe(
+        'Nest this room inside an existing parent room on the same floor (top-down design, e.g. WC inside "Master Bedroom" or shaft inside "Living & Kitchen").',
+      ),
     north_of: z.string().optional().describe('Place touching the north side of this room.'),
     south_of: z.string().optional().describe('Place touching the south side of this room.'),
     east_of: z.string().optional().describe('Place touching the east side of this room.'),
@@ -89,11 +111,18 @@ export const BssInputSchema = z
       .object({ x: z.number(), z: z.number() })
       .optional()
       .describe('Fallback southwest corner coordinates in meters from the lot southwest corner.'),
-    gap: z.number().optional().describe('Clear gap in meters from the anchor. Defaults to 0.'),
+    gap: z
+      .number()
+      .optional()
+      .describe(
+        'Clear gap in meters from the anchor (or inset from parent room edges when using "in"). Defaults to 0.',
+      ),
     align: z
       .string()
       .optional()
-      .describe('Alignment along shared edge: "west", "east", "north", "south", or "center".'),
+      .describe(
+        'Alignment: "west", "east", "north", "south", "center", or corners ("north-west", "north-east", "south-west", "south-east") when using "in" (defaults to "north-west").',
+      ),
     outdoor: z
       .boolean()
       .optional()
@@ -103,6 +132,12 @@ export const BssInputSchema = z
       .optional()
       .describe(
         'Wall sides to leave open without a physical wall ("north", "south", "east", "west"), replaced by invisible room separators.',
+      ),
+    open_to: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Names of adjacent rooms on the same floor to open a shared passage to, removing only the shared boundary wall segment.',
       ),
     mezzanine: z
       .boolean()
@@ -116,6 +151,7 @@ export const BssInputSchema = z
   .passthrough()
 
 export const PRIMARY_ANCHOR_KEYS = [
+  'in',
   'north_of',
   'south_of',
   'east_of',
@@ -135,11 +171,20 @@ const VALID_BSS_KEYS = new Set<string>([
   'align',
   'outdoor',
   'open_sides',
+  'open_to',
   'mezzanine',
   'host_room',
 ])
 
-const ROOM_REF_KEYS = ['north_of', 'south_of', 'east_of', 'west_of', 'above', 'host_room'] as const
+const ROOM_REF_KEYS = [
+  'in',
+  'north_of',
+  'south_of',
+  'east_of',
+  'west_of',
+  'above',
+  'host_room',
+] as const
 
 const FORBIDDEN_DIRECTION_RE = /\b(left|right|front|back)\b|^(left|right|front|back)_of$/i
 
@@ -216,6 +261,24 @@ function invalidDirectionError(term: string): ToolErrorResult {
   )
 }
 
+function normalizeRoomAlign(rawAlign: string): string {
+  const trimmed = rawAlign.trim().toLowerCase()
+  switch (trimmed) {
+    case 'northwest':
+      return 'north-west'
+    case 'northeast':
+      return 'north-east'
+    case 'southwest':
+      return 'south-west'
+    case 'southeast':
+      return 'south-east'
+    default:
+      return trimmed
+  }
+}
+
+const CORNER_ALIGNS = new Set<BssAlign>(['north-west', 'north-east', 'south-west', 'south-east'])
+
 function isHorizontalAnchor(bss: Record<string, unknown>): boolean {
   return (
     bss.north_of !== undefined ||
@@ -284,7 +347,7 @@ export function validateAndNormalizeBss(
     if (FORBIDDEN_DIRECTION_RE.test(normalized.align)) {
       return { ok: false, error: invalidDirectionError(normalized.align) }
     }
-    normalized.align = normalized.align.trim().toLowerCase()
+    normalized.align = normalizeRoomAlign(normalized.align)
   }
 
   for (const key of ROOM_REF_KEYS) {
@@ -310,7 +373,7 @@ export function validateAndNormalizeBss(
       error: toolError(
         'invalid_placement',
         'bss is missing a primary placement anchor.',
-        'Include exactly one of: north_of, south_of, east_of, west_of, from, above, or at.',
+        'Include exactly one of: in, north_of, south_of, east_of, west_of, from, above, or at.',
       ),
     }
   }
@@ -320,7 +383,7 @@ export function validateAndNormalizeBss(
       error: toolError(
         'invalid_placement',
         `Conflicting placement anchors in bss: ${anchors.join(', ')}.`,
-        'Use only one primary placement anchor: north_of, south_of, east_of, west_of, from, above, or at.',
+        'Use only one primary placement anchor: in, north_of, south_of, east_of, west_of, from, above, or at.',
       ),
     }
   }
@@ -378,7 +441,7 @@ export function validateAndNormalizeBss(
         error: toolError(
           'invalid_placement',
           'gap cannot be combined with "at" or "above".',
-          'Use gap only with from or *_of anchors, or set gap to 0.',
+          'Use gap only with in, from, or *_of anchors, or set gap to 0.',
         ),
       }
     }
@@ -393,11 +456,23 @@ export function validateAndNormalizeBss(
         error: toolError(
           'invalid_placement',
           `Invalid align "${String(normalized.align)}".`,
-          'Use one of: "west", "east", "north", "south", "center".',
+          normalized.in !== undefined
+            ? 'Use one of: "north-west", "north-east", "south-west", "south-east", "north", "south", "east", "west", or "center".'
+            : 'Use one of: "west", "east", "north", "south", "center".',
         ),
       }
     }
     const align = parsedAlign.data
+    if (normalized.in === undefined && CORNER_ALIGNS.has(align)) {
+      return {
+        ok: false,
+        error: toolError(
+          'invalid_placement',
+          `Corner align "${align}" is only valid when placing a nested room with "in".`,
+          'Use "west", "east", "north", "south", or "center", or anchor the room with "in".',
+        ),
+      }
+    }
     if (isHorizontalAnchor(normalized) && (align === 'north' || align === 'south')) {
       return {
         ok: false,
@@ -485,6 +560,43 @@ export function validateAndNormalizeBss(
       delete normalized.open_sides
     } else {
       normalized.open_sides = deduped
+    }
+  }
+  if (normalized.open_to !== undefined) {
+    if (!Array.isArray(normalized.open_to)) {
+      return {
+        ok: false,
+        error: toolError(
+          'invalid_placement',
+          '"open_to" must be an array of room names.',
+          'Pass open_to as an array of adjacent room names (e.g. ["Back Hall 2"]).',
+        ),
+      }
+    }
+    const dedupedOpenTo: string[] = []
+    const seenOpenTo = new Set<string>()
+    for (const rawEntry of normalized.open_to) {
+      if (typeof rawEntry !== 'string' || rawEntry.trim().length === 0) {
+        return {
+          ok: false,
+          error: toolError(
+            'invalid_placement',
+            '"open_to" entries must be non-empty room names.',
+            'Pass valid room names in open_to (e.g. ["Back Hall 2"]).',
+          ),
+        }
+      }
+      const trimmed = rawEntry.trim()
+      const key = normalizeName(trimmed)
+      if (!seenOpenTo.has(key)) {
+        seenOpenTo.add(key)
+        dedupedOpenTo.push(trimmed)
+      }
+    }
+    if (dedupedOpenTo.length === 0) {
+      delete normalized.open_to
+    } else {
+      normalized.open_to = dedupedOpenTo
     }
   }
   if (normalized.mezzanine !== undefined && typeof normalized.mezzanine !== 'boolean') {
@@ -696,6 +808,7 @@ export function resolveBssRect(
   let maxZ = 0
   let appliedAlign: BssAlign | undefined = bss.align
   const appliedGap: number | undefined =
+    bss.in !== undefined ||
     bss.from !== undefined ||
     bss.north_of !== undefined ||
     bss.south_of !== undefined ||
@@ -732,7 +845,132 @@ export function resolveBssRect(
     return [roundToGrid(bz - d), bz] as const
   }
 
-  if (bss.from !== undefined) {
+  if (bss.in !== undefined) {
+    const refKey = normalizeName(bss.in)
+    const parentRoom = sameFloorRooms.find((r) => normalizeName(r.name) === refKey)
+    if (!parentRoom) {
+      const elsewhere = allRooms.find(
+        (r) => r.id !== excludeRoomId && normalizeName(r.name) === refKey,
+      )
+      if (elsewhere) {
+        const otherFloor = orderedFloors.find((f) => f.id === elsewhere.parentId)
+        return {
+          ok: false,
+          error: toolError(
+            'invalid_placement',
+            `Room "${elsewhere.name}" is on ${otherFloor ? getFloorLabel(otherFloor) : 'another floor'}, not ${getFloorLabel(targetFloor)}.`,
+            `Place this room inside a room on ${getFloorLabel(targetFloor)}.`,
+          ),
+        }
+      }
+      return {
+        ok: false,
+        error: unknownRoomRefError(
+          bss.in,
+          sameFloorRooms,
+          `Create "${bss.in}" on ${getFloorLabel(targetFloor)} first.`,
+        ),
+      }
+    }
+    if (isOutdoor && parentRoom.hasCeiling !== false) {
+      return {
+        ok: false,
+        error: toolError(
+          'invalid_placement',
+          `Cannot place outdoor room inside indoor room "${parentRoom.name}".`,
+          `Set outdoor: false, or place the outdoor space adjacent to "${parentRoom.name}" using north_of/south_of/east_of/west_of.`,
+        ),
+      }
+    }
+    if (parentRoom.floor?.support === 'open' && !isMezzanine) {
+      return {
+        ok: false,
+        error: toolError(
+          'invalid_placement',
+          `Room "${parentRoom.name}" is a mezzanine and cannot contain nested rooms via "in".`,
+          'Nest rooms inside a standard enclosed room instead.',
+        ),
+      }
+    }
+
+    const parentRect = polygonBounds(parentRoom.polygon)
+    const align: BssAlign = bss.align ?? 'north-west'
+    appliedAlign = align
+    const effectiveGap = align === 'center' ? 0 : gap
+
+    const innerMinX =
+      align === 'west' || align === 'north-west' || align === 'south-west'
+        ? parentRect.minX + effectiveGap
+        : parentRect.minX
+    const innerMaxX =
+      align === 'east' || align === 'north-east' || align === 'south-east'
+        ? parentRect.maxX - effectiveGap
+        : parentRect.maxX
+    const innerMinZ =
+      align === 'north' || align === 'north-west' || align === 'north-east'
+        ? parentRect.minZ + effectiveGap
+        : parentRect.minZ
+    const innerMaxZ =
+      align === 'south' || align === 'south-west' || align === 'south-east'
+        ? parentRect.maxZ - effectiveGap
+        : parentRect.maxZ
+
+    if (bss.width === 'full') {
+      minX = roundToGrid(innerMinX)
+      maxX = roundToGrid(innerMaxX)
+    } else {
+      const w = bss.width as number
+      if (align === 'east' || align === 'north-east' || align === 'south-east') {
+        maxX = roundToGrid(innerMaxX)
+        minX = roundToGrid(maxX - w)
+      } else if (align === 'center' || align === 'north' || align === 'south') {
+        const cx = (innerMinX + innerMaxX) / 2
+        minX = roundToGrid(cx - w / 2)
+        maxX = roundToGrid(minX + w)
+      } else {
+        minX = roundToGrid(innerMinX)
+        maxX = roundToGrid(minX + w)
+      }
+    }
+
+    if (bss.depth === 'full') {
+      minZ = roundToGrid(innerMinZ)
+      maxZ = roundToGrid(innerMaxZ)
+    } else {
+      const d = bss.depth as number
+      if (align === 'south' || align === 'south-west' || align === 'south-east') {
+        maxZ = roundToGrid(innerMaxZ)
+        minZ = roundToGrid(maxZ - d)
+      } else if (align === 'center' || align === 'west' || align === 'east') {
+        const cz = (innerMinZ + innerMaxZ) / 2
+        minZ = roundToGrid(cz - d / 2)
+        maxZ = roundToGrid(minZ + d)
+      } else {
+        minZ = roundToGrid(innerMinZ)
+        maxZ = roundToGrid(minZ + d)
+      }
+    }
+
+    const availW = Math.max(0, roundToGrid(innerMaxX - innerMinX))
+    const availD = Math.max(0, roundToGrid(innerMaxZ - innerMinZ))
+    const reqW = roundToGrid(maxX - minX)
+    const reqD = roundToGrid(maxZ - minZ)
+    if (
+      minX < parentRect.minX - 1e-4 ||
+      maxX > parentRect.maxX + 1e-4 ||
+      minZ < parentRect.minZ - 1e-4 ||
+      maxZ > parentRect.maxZ + 1e-4
+    ) {
+      return {
+        ok: false,
+        error: toolError(
+          'invalid_size',
+          `Child room (${formatNumber(reqW)} x ${formatNumber(reqD)} m) exceeds "${parentRoom.name}" bounds (max ${formatNumber(availW)} x ${formatNumber(availD)} m).`,
+          `Reduce width to at most ${formatNumber(availW)} m, depth to at most ${formatNumber(availD)} m, or reduce gap inside "${parentRoom.name}".`,
+        ),
+      }
+    }
+  } else if (bss.from !== undefined) {
     if (bss.from === 'lot south edge' || bss.from === 'lot north edge') {
       const align: BssAlign = bss.align ?? 'west'
       appliedAlign = align
@@ -978,6 +1216,23 @@ export function synthesizeFallbackBss(
       bss.open_sides = deduped
     }
   }
+  if (isPlainObject(rawBss) && Array.isArray(rawBss.open_to)) {
+    const dedupedOpenTo: string[] = []
+    const seenOpenTo = new Set<string>()
+    for (const entry of rawBss.open_to) {
+      if (typeof entry !== 'string') continue
+      const trimmed = entry.trim()
+      if (!trimmed) continue
+      const key = normalizeName(trimmed)
+      if (!seenOpenTo.has(key)) {
+        seenOpenTo.add(key)
+        dedupedOpenTo.push(trimmed)
+      }
+    }
+    if (dedupedOpenTo.length > 0) {
+      bss.open_to = dedupedOpenTo
+    }
+  }
   if (zone.floor?.support === 'open') {
     bss.mezzanine = true
     const host = zone.hostZoneId ? roomsById.get(zone.hostZoneId) : undefined
@@ -1010,6 +1265,18 @@ export function syncRenamedRoomInBss(
       if (typeof val === 'string' && normalizeName(val) === oldKey) {
         nextBss[key] = newName
         changed = true
+      }
+    }
+    if (Array.isArray(nextBss.open_to)) {
+      const updatedOpenTo = nextBss.open_to.map((entry) => {
+        if (typeof entry === 'string' && normalizeName(entry) === oldKey) {
+          changed = true
+          return newName
+        }
+        return entry
+      })
+      if (changed) {
+        nextBss.open_to = updatedOpenTo
       }
     }
     if (changed) {

@@ -870,6 +870,42 @@ describe('Furniture & Items MCP tools (Group 6)', () => {
       const driftedList = getText(await handleListItems(operations, { floor: 0 }))
       expect(driftedList).toContain('"at":{"x":0.5,"z":4.5}')
     })
+
+    it('rejects placing an item inside a nested hole with in + align center, while allowing valid remaining corners', async () => {
+      await handleCreateProject(operations, {
+        name: 'Holed Room Items',
+        lot: { width: 6, depth: 10 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Living & Kitchen',
+        bss: { width: 'full', depth: 6.0, from: 'lot south edge', gap: 1.0 },
+      })
+      await handleCreateRoom(operations, {
+        name: 'Elevator Shaft',
+        bss: { in: 'Living & Kitchen', width: 2.0, depth: 2.0, align: 'center' },
+      })
+
+      // Center of Living & Kitchen falls inside Elevator Shaft hole -> rejected cleanly
+      const centerErr = parseError(
+        await handleCreateItem(operations, {
+          asset: 'coffee-table',
+          floor: 0,
+          bss: { in: 'Living & Kitchen', align: 'center' },
+        }),
+      )
+      expect(centerErr.code).toBe('invalid_placement')
+
+      // Placing in south-west corner with gap lands cleanly in remaining floor area
+      const cornerOk = getText(
+        await handleCreateItem(operations, {
+          asset: 'indoor-plant',
+          floor: 0,
+          bss: { in: 'Living & Kitchen', align: 'south-west', gap: 0.3 },
+        }),
+      )
+      expect(cornerOk).toContain('Created item')
+      expect(cornerOk).toContain('0 new warnings.')
+    })
   })
 
   describe('MCP protocol integration', () => {
