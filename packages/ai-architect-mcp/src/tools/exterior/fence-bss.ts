@@ -24,7 +24,14 @@ export type FenceNodeStyle = (typeof FENCE_NODE_STYLES)[number]
 export const RAILING_FENCE_STYLES = ['glass', 'metal'] as const
 export type RailingFenceStyle = (typeof RAILING_FENCE_STYLES)[number]
 
-export const ALL_FENCE_STYLES = [...FENCE_NODE_STYLES, ...RAILING_FENCE_STYLES] as const
+export const WALL_FENCE_STYLES = ['wall'] as const
+export type WallFenceStyle = (typeof WALL_FENCE_STYLES)[number]
+
+export const ALL_FENCE_STYLES = [
+  ...FENCE_NODE_STYLES,
+  ...RAILING_FENCE_STYLES,
+  ...WALL_FENCE_STYLES,
+] as const
 export type AiFenceStyle = (typeof ALL_FENCE_STYLES)[number]
 
 export const FENCE_BASES = ['grounded', 'floating', 'raised'] as const
@@ -44,6 +51,14 @@ export const GATE_POST_CLEARANCE_M = 0.2
 
 export function isRailingFenceStyle(style: AiFenceStyle): style is RailingFenceStyle {
   return style === 'glass' || style === 'metal'
+}
+
+export function isWallFenceStyle(style: AiFenceStyle): style is WallFenceStyle {
+  return style === 'wall'
+}
+
+export function isWallBackedFenceStyle(style: AiFenceStyle): boolean {
+  return isRailingFenceStyle(style) || isWallFenceStyle(style)
 }
 
 export function defaultFenceStyleForFloor(floor: LevelNode): AiFenceStyle {
@@ -501,13 +516,13 @@ export function validateAndNormalizeFenceBss(
 
   let gate: FenceGateBss | undefined
   if (normalized.gate !== undefined) {
-    if (isRailingFenceStyle(style)) {
+    if (isWallBackedFenceStyle(style)) {
       if (!options.allowStripGate) {
         return {
           ok: false,
           error: toolError(
             'invalid_parameter',
-            `gate is not supported with railing style "${style}".`,
+            `gate is not supported with style "${style}".`,
             'Remove gate from bss, or choose a fence style (privacy, slat, horizontal, guard, rail, picket).',
           ),
         }
@@ -950,11 +965,13 @@ export function reconcileFenceBss(params: {
   const nodes = operations.getNodes() as Readonly<Record<string, AnyNode>>
 
   const style: AiFenceStyle =
-    entry.kind === 'railing'
-      ? entry.node.railing?.style === 'metal'
-        ? 'metal'
-        : 'glass'
-      : (entry.node.style as AiFenceStyle)
+    entry.kind === 'wall'
+      ? 'wall'
+      : entry.kind === 'railing'
+        ? entry.node.railing?.style === 'metal'
+          ? 'metal'
+          : 'glass'
+        : (entry.node.style as AiFenceStyle)
   const base: AiFenceBase | undefined =
     entry.kind === 'fence' ? (entry.node.baseStyle as AiFenceBase) : undefined
 

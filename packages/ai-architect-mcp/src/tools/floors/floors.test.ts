@@ -143,7 +143,7 @@ function addTestRoom(
   name: string,
 ): void {
   const zone: ZoneNode = {
-    id: id as ZoneNode['id'],
+    id: (id.startsWith('zone_') ? id : `zone_${id}`) as ZoneNode['id'],
     object: 'node',
     type: 'zone',
     name,

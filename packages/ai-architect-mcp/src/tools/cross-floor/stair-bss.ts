@@ -40,8 +40,21 @@ import {
 export const STAIR_LAYOUTS = ['straight', 'l', 'u'] as const
 export type StairLayout = (typeof STAIR_LAYOUTS)[number]
 
-export const STAIR_RAILINGS = ['both', 'none', 'inner', 'outer'] as const
+export const STAIR_RAILINGS = [
+  'both',
+  'none',
+  'inner',
+  'outer',
+  'north',
+  'south',
+  'east',
+  'west',
+] as const
 export type StairRailing = (typeof STAIR_RAILINGS)[number]
+
+function isCardinalStairRailing(railing: StairRailing): railing is CardinalDirection {
+  return railing === 'north' || railing === 'south' || railing === 'east' || railing === 'west'
+}
 
 export const STAIR_RAILING_STYLES = StairRailingStyle.options
 export type StairRailingStyleValue = StairRailingStyle
@@ -235,8 +248,12 @@ export function pascalTurnToCompass(
 export function mapStairRailingToPascal(
   railing: StairRailing,
   pascalTurn: 'left' | 'right' | undefined,
+  climb: CardinalDirection,
 ): StairRailingMode {
   if (railing === 'both' || railing === 'none') return railing
+  if (isCardinalStairRailing(railing)) {
+    return mapCompassTurnToPascal(climb, railing) ?? 'both'
+  }
   if (railing === 'inner') {
     return pascalTurn === 'right' ? 'right' : 'left'
   }
@@ -247,10 +264,13 @@ export function pascalRailingToStairRailing(
   mode: StairRailingMode | undefined,
   layout: StairLayout,
   pascalTurn: 'left' | 'right' | undefined,
+  climb: CardinalDirection,
 ): StairRailing {
   if (!mode || mode === 'both') return 'both'
   if (mode === 'none') return 'none'
-  if (layout === 'straight' || !pascalTurn) return 'both'
+  if (layout === 'straight' || !pascalTurn) {
+    return pascalTurnToCompass(climb, mode)
+  }
   if (mode === 'left') return pascalTurn === 'left' ? 'inner' : 'outer'
   return pascalTurn === 'right' ? 'inner' : 'outer'
 }
@@ -503,7 +523,7 @@ export function preValidateStairBss(
         error: toolError(
           'invalid_parameter',
           `Invalid railing "${normalized.railing}".`,
-          'Use "both", "none", "inner" (L/U only), or "outer" (L/U only).',
+          'Use "both", "none", a side direction ("north", "south", "east", "west" for straight stairs), or "inner"/"outer" (L/U only).',
         ),
       }
     }
@@ -776,8 +796,31 @@ export function resolveStairBssAndPlacement(params: {
       error: toolError(
         'invalid_parameter',
         `railing "${pre.railing}" is only valid for "l" or "u" stairs, not "straight".`,
-        'Use railing "both" or "none" for a straight stair.',
+        'Use railing "both", "none", or a perpendicular side ("north", "south", "east", "west") for a straight stair.',
       ),
+    }
+  }
+  if (isCardinalStairRailing(pre.railing)) {
+    if (layout !== 'straight') {
+      return {
+        ok: false,
+        error: toolError(
+          'invalid_parameter',
+          `Cardinal railing "${pre.railing}" is only valid for "straight" stairs, not "${layout}".`,
+          'Use railing "both", "none", "inner", or "outer" for L/U stairs.',
+        ),
+      }
+    }
+    if (!mapCompassTurnToPascal(climb, pre.railing)) {
+      const validSides = Object.keys(TURN_MAP[climb]).join('" or "')
+      return {
+        ok: false,
+        error: toolError(
+          'invalid_parameter',
+          `Railing side "${pre.railing}" is parallel to climb "${climb}".`,
+          `For a straight stair climbing ${climb}, use railing "${validSides}", "both", or "none".`,
+        ),
+      }
     }
   }
 
@@ -843,7 +886,7 @@ export function resolveStairBssAndPlacement(params: {
 
   const rotationDeg = climbToRotationDeg(climb)
   const rotationRad = (rotationDeg * Math.PI) / 180
-  const pascalRailingMode = mapStairRailingToPascal(pre.railing, pascalTurn)
+  const pascalRailingMode = mapStairRailingToPascal(pre.railing, pascalTurn, climb)
   const railingStyle = pre.railingStyle ?? 'balusters'
 
   const computePlanAt = (posX: number, posZ: number) => {
@@ -1057,6 +1100,7 @@ export function reconcileStairBss(
     stair.railingMode,
     inferred.layout,
     inferred.pascalTurn,
+    inferred.climb,
   )
   const anchorFields: Partial<StairBssObject> = {}
   if (base) {

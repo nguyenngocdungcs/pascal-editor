@@ -33,6 +33,8 @@ import {
   FenceBssInputSchema,
   type FenceBssObject,
   isRailingFenceStyle,
+  isWallBackedFenceStyle,
+  isWallFenceStyle,
   type ResolvedFencePlacement,
   reconcileFenceBss,
   resolveFencePlacement,
@@ -94,7 +96,7 @@ function unknownFenceError(entries: readonly FenceEntry[], query: string): ToolE
 }
 
 type PreservedFenceAppearance = {
-  fromKind: 'fence' | 'railing'
+  fromKind: 'fence' | 'railing' | 'wall'
   slots?: Record<string, string>
   material?: unknown
   materialPreset?: string
@@ -113,11 +115,14 @@ function extractPreservedAppearance(entry: FenceEntry): PreservedFenceAppearance
 
 function mapSlotsForTargetKind(
   preserved: PreservedFenceAppearance | undefined,
-  toKind: 'fence' | 'railing',
+  toKind: 'fence' | 'railing' | 'wall',
 ): Record<string, string> | undefined {
   if (!preserved?.slots) return undefined
   if (preserved.fromKind === toKind) {
     return { ...preserved.slots }
+  }
+  if (toKind === 'wall' || preserved.fromKind === 'wall') {
+    return undefined
   }
   const mapped: Record<string, string> = {}
   if (toKind === 'railing') {
@@ -147,6 +152,40 @@ function createFenceOrRailingNode(params: {
   preserved?: PreservedFenceAppearance
 }): AnyNodeId {
   const { operations, fenceName, floorId, style, base, placement, preserved } = params
+
+  if (isWallFenceStyle(style)) {
+    const res = applyAgentOp(
+      operations,
+      addWall,
+      {
+        levelId: floorId,
+        start: placement.start,
+        end: placement.end,
+        height: placement.height,
+        thickness: 0.2,
+      },
+      floorId,
+    )
+    const wallId = res.wallId as AnyNodeId
+    const wall = operations.getNode(wallId) as WallNode | null
+    const mappedSlots = mapSlotsForTargetKind(preserved, 'wall')
+    operations.updateNode(wallId, {
+      name: fenceName,
+      ...(mappedSlots ? { slots: mappedSlots } : {}),
+      ...(preserved?.material !== undefined
+        ? { material: preserved.material as WallNode['material'] }
+        : {}),
+      ...(preserved?.materialPreset !== undefined
+        ? { materialPreset: preserved.materialPreset }
+        : {}),
+      metadata: {
+        ...(wall?.metadata ?? {}),
+        aiArchitectKind: 'fence',
+        bss: placement.bss,
+      },
+    })
+    return wallId
+  }
 
   if (isRailingFenceStyle(style)) {
     const res = applyAgentOp(
@@ -255,12 +294,12 @@ export async function handleCreateFence(
   const style = rawStyle as AiFenceStyle
 
   let base: AiFenceBase | undefined
-  if (isRailingFenceStyle(style)) {
+  if (isWallBackedFenceStyle(style)) {
     if (input.base !== undefined) {
       return toolError(
         'invalid_parameter',
-        `"base" is not supported for railing style "${style}".`,
-        'Omit "base" for glass/metal railings, or choose a fence style (privacy, slat, horizontal, guard, rail, picket).',
+        `"base" is not supported for style "${style}".`,
+        'Omit "base" for glass/metal railings or solid "wall" fences, or choose a fence style (privacy, slat, horizontal, guard, rail, picket).',
       )
     }
   } else {
@@ -311,7 +350,7 @@ export async function handleCreateFence(
   if (input.name === undefined) defaultsUsed.push(`name = "${fenceName}"`)
   if (input.floor === undefined) defaultsUsed.push('floor = 0')
   if (input.style === undefined) defaultsUsed.push(`style = ${style}`)
-  if (!isRailingFenceStyle(style) && input.base === undefined) {
+  if (!isWallBackedFenceStyle(style) && input.base === undefined) {
     defaultsUsed.push(`base = ${base}`)
   }
   defaultsUsed.push(...bssCheck.value.defaultsUsed)
@@ -348,7 +387,7 @@ export async function handleCreateFence(
   const afterWarnings = checkDesignGeometry(operations)
   const newWarningsCount = countNewWarnings(beforeWarnings, afterWarnings)
 
-  const stylePart = isRailingFenceStyle(style) ? `(${style})` : `(${style}, base: ${base})`
+  const stylePart = isWallBackedFenceStyle(style) ? `(${style})` : `(${style}, base: ${base})`
   const gatePart = placement.gatePlan
     ? `, with ${placement.gatePlan.leafType} gate (${formatNumber(placement.gatePlan.width)} m)`
     : ''
@@ -457,12 +496,12 @@ export async function handleUpdateFence(
   const nextStyle = rawNextStyle as AiFenceStyle
 
   let nextBase: AiFenceBase | undefined
-  if (isRailingFenceStyle(nextStyle)) {
+  if (isWallBackedFenceStyle(nextStyle)) {
     if (hasBase) {
       return toolError(
         'invalid_parameter',
-        `"base" is not supported for railing style "${nextStyle}".`,
-        'Omit "base" when switching to glass or metal railing.',
+        `"base" is not supported for style "${nextStyle}".`,
+        'Omit "base" when switching to glass, metal, or wall style.',
       )
     }
   } else {
@@ -537,7 +576,7 @@ export async function handleUpdateFence(
     hasNewName && normalizeName(nextName) !== normalizeName(existingName)
       ? `"${existingName}" -> "${nextName}"`
       : `"${nextName}"`
-  const stylePart = isRailingFenceStyle(nextStyle)
+  const stylePart = isWallBackedFenceStyle(nextStyle)
     ? `(${nextStyle})`
     : `(${nextStyle}, base: ${nextBase})`
   const gatePart = placement.gatePlan
@@ -663,7 +702,7 @@ export function registerFenceTools(server: McpServer, operations: SceneOperation
     {
       title: 'Create fence or railing',
       description:
-        'Create a fence segment (optionally with a gate) or a glass/metal balcony/terrace railing using FenceBssObject.',
+        'Create a fence segment (optionally with a gate), a glass/metal balcony railing, or a solid masonry boundary wall (style: "wall") using FenceBssObject.',
       inputSchema: z.object({
         name: z
           .string()
@@ -677,7 +716,7 @@ export function registerFenceTools(server: McpServer, operations: SceneOperation
           .enum(ALL_FENCE_STYLES)
           .optional()
           .describe(
-            'Fence/railing style: privacy, slat, horizontal, guard, rail, picket, glass, or metal. Defaults to "slat" on floor 0, "glass" on upper/roof floors.',
+            'Fence/railing style: privacy, slat, horizontal, guard, rail, picket, glass, metal, or wall (solid masonry boundary wall). Defaults to "slat" on floor 0, "glass" on upper/roof floors.',
           ),
         base: z
           .enum(FENCE_BASES)

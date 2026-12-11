@@ -623,6 +623,70 @@ describe('Exterior & Style MCP tools (Group 7)', () => {
       expect(operations.findNodes({ type: 'fence' })).toHaveLength(0)
     })
 
+    it('creates solid masonry boundary wall (style: "wall"), paints both faces, and triggers 0 open_wall warnings', async () => {
+      await handleCreateProject(operations, { name: 'Yard Walls', lot: { width: 5, depth: 14 } })
+      await handleCreateRoom(operations, {
+        name: 'Front Yard',
+        floor: 0,
+        bss: { width: 'full', depth: 2.5, from: 'lot south edge', outdoor: true },
+      })
+
+      const created = getText(
+        await handleCreateFence(operations, {
+          name: 'West Yard Wall',
+          floor: 0,
+          style: 'wall',
+          bss: { on: 'Front Yard / west', height: 2.4 },
+        }),
+      )
+      expect(created).toContain('Created fence "West Yard Wall" (wall) on floor 0')
+      expect(created).toContain('height 2.4 m')
+      expect(created).toContain('0 new warnings')
+
+      const solidWall = (operations.findNodes({ type: 'wall' }) as WallNode[]).find(
+        (w) => w.name === 'West Yard Wall',
+      )!
+      expect(solidWall).toBeDefined()
+      expect(isRailingWall(solidWall)).toBe(false)
+      expect(solidWall.metadata?.aiArchitectKind).toBe('fence')
+      expect(solidWall.thickness).toBe(0.2)
+      expect(solidWall.height).toBe(2.4)
+
+      const painted = getText(
+        await handleSetMaterial(operations, {
+          targets: ['West Yard Wall'],
+          color: '#f5f2eb',
+        }),
+      )
+      expect(painted).toContain('Applied color #F5F2EB to 1 target')
+      const updatedWall = operations.getNode(solidWall.id) as WallNode
+      expect(updatedWall.slots?.a).toBeDefined()
+      expect(updatedWall.slots?.b).toBeDefined()
+
+      const listed = getText(await handleListFences(operations, { floor: 0 }))
+      expect(listed).toContain('West Yard Wall')
+      expect(listed).toContain('wall')
+
+      expect(
+        parseError(
+          await handleCreateFence(operations, {
+            style: 'wall',
+            base: 'grounded',
+            bss: { on: 'Front Yard / east' },
+          }),
+        ).code,
+      ).toBe('invalid_parameter')
+
+      expect(
+        parseError(
+          await handleCreateFence(operations, {
+            style: 'wall',
+            bss: { on: 'Front Yard / east', gate: { width: 1.0 } },
+          }),
+        ).code,
+      ).toBe('invalid_parameter')
+    })
+
     it('rejects invalid fence inputs (gate_too_wide, glass+base, glass+gate, forbidden direction)', async () => {
       await handleCreateProject(operations, { name: 'Fence Errors', lot: { width: 5, depth: 20 } })
 

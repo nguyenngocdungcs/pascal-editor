@@ -10,18 +10,17 @@ import {
   stairFootprintAABB,
 } from '@pascal-app/core'
 import { wallResolvedHeight } from '@pascal-app/core/agent-operations'
-import {
-  type AnyNode,
-  type DoorNode,
-  type ElevatorNode,
-  type FloorOpeningNode,
-  type ItemNode,
-  isRailingWall,
-  type LevelNode,
-  type StairNode,
-  type WallNode,
-  type WindowNode,
-  type ZoneNode,
+import type {
+  AnyNode,
+  DoorNode,
+  ElevatorNode,
+  FloorOpeningNode,
+  ItemNode,
+  LevelNode,
+  StairNode,
+  WallNode,
+  WindowNode,
+  ZoneNode,
 } from '@pascal-app/core/schema'
 import { stairSegmentFootprints } from '@pascal-app/core/stair-footprint'
 import type { SceneOperations } from '@pascal-app/mcp'
@@ -44,6 +43,7 @@ import {
   getAllRoofs,
   getRoofCoveredFloor,
   getRoofWorldBounds,
+  isFenceWall,
 } from '../exterior/helpers'
 import {
   type FloorTarget,
@@ -447,7 +447,7 @@ export function checkDesignGeometry(
   for (const floor of targetFloors) {
     const floorTitle = warningFloorTitle(floor)
     const floorRooms = allRooms.filter((r) => r.parentId === floor.id)
-    const floorWalls = allWalls.filter((w) => w.parentId === floor.id && !isRailingWall(w))
+    const floorWalls = allWalls.filter((w) => w.parentId === floor.id && !isFenceWall(w))
 
     // 1. room_overlap: check polygon intersections on the same floor
     const reportedPairs = new Set<string>()
@@ -598,9 +598,9 @@ export function checkDesignGeometry(
       }
     }
 
-    // 3. open_wall: detect unclosed wall ends via @pascal-app/core (excluding railing walls)
+    // 3. open_wall: detect unclosed wall ends via @pascal-app/core (excluding fence/railing walls)
     const openEnds = findOpenWallEnds(nodes, floor.id).filter(
-      (end) => !isRailingWall(nodes[end.wallId as keyof typeof nodes]),
+      (end) => !isFenceWall(nodes[end.wallId as keyof typeof nodes]),
     )
     const openCountByWall = new Map<string, number>()
     for (const end of openEnds) {

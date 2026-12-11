@@ -14,7 +14,6 @@ import {
   type FloorOpeningNode,
   getScaledDimensions,
   type ItemNode,
-  isRailingWall,
   type LevelNode,
   type StairNode,
   type WallNode,
@@ -46,6 +45,7 @@ import {
   getAllFences,
   getAllRoofs,
   getRoofCoveredFloor,
+  isFenceWall,
 } from '../exterior/helpers'
 import { formatRoofOverhang, reconcileRoofBss } from '../exterior/roof-bss'
 import {
@@ -174,7 +174,7 @@ export async function handleViewPlan(
     type: 'wall',
     parentId: targetFloor.id,
   }) as WallNode[]
-  const floorWalls = floorAllWalls.filter((w) => !isRailingWall(w))
+  const floorWalls = floorAllWalls.filter((w) => !isFenceWall(w))
 
   const nodes = operations.getNodes() as Readonly<Record<string, AnyNode>>
   const allStairs = operations.findNodes({ type: 'stair' }) as StairNode[]

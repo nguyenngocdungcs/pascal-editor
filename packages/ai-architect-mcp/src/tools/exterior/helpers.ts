@@ -26,10 +26,17 @@ export function sanitizePascalIds(text: string): string {
   return text.replace(PASCAL_ID_RE, 'target')
 }
 
-export type FenceEntry = { kind: 'fence'; node: FenceNode } | { kind: 'railing'; node: WallNode }
+export type FenceEntry =
+  | { kind: 'fence'; node: FenceNode }
+  | { kind: 'railing'; node: WallNode }
+  | { kind: 'wall'; node: WallNode }
 
-export function isFenceWall(node: AnyNode | undefined): node is WallNode {
-  return node?.type === 'wall' && isRailingWall(node)
+export function isSolidFenceWall(node: AnyNode | undefined): boolean {
+  return node?.type === 'wall' && !isRailingWall(node) && node.metadata?.aiArchitectKind === 'fence'
+}
+
+export function isFenceWall(node: AnyNode | undefined): boolean {
+  return node?.type === 'wall' && (isRailingWall(node) || isSolidFenceWall(node))
 }
 
 export function getAllRoofs(operations: SceneOperations): RoofNode[] {
@@ -38,10 +45,13 @@ export function getAllRoofs(operations: SceneOperations): RoofNode[] {
 
 export function getAllFences(operations: SceneOperations): FenceEntry[] {
   const fences = operations.findNodes({ type: 'fence' }) as FenceNode[]
-  const railingWalls = (operations.findNodes({ type: 'wall' }) as WallNode[]).filter(isRailingWall)
+  const allWalls = operations.findNodes({ type: 'wall' }) as WallNode[]
+  const railingWalls = allWalls.filter(isRailingWall)
+  const solidFenceWalls = allWalls.filter(isSolidFenceWall)
   return [
     ...fences.map((node): FenceEntry => ({ kind: 'fence', node })),
     ...railingWalls.map((node): FenceEntry => ({ kind: 'railing', node })),
+    ...solidFenceWalls.map((node): FenceEntry => ({ kind: 'wall', node })),
   ]
 }
 

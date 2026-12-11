@@ -23,7 +23,6 @@ import {
   type AnyNodeId,
   type CeilingNode,
   isGlazedRoofSegment,
-  isRailingWall,
   type RoofNode,
   type RoofSegmentNode,
   type SceneMaterial,
@@ -53,6 +52,7 @@ import {
   type FenceEntry,
   getAllFences,
   getAllRoofs,
+  isFenceWall,
   normalizeLibraryMaterialRef,
   sanitizePascalIds,
   stripLibraryPrefix,
@@ -263,7 +263,7 @@ function getRoomSideWalls(
   const edgeMax = axis === 'H' ? b.maxX : b.maxZ
 
   return levelWalls.filter((w) => {
-    if (isRailingWall(w) || Math.abs(w.curveOffset ?? 0) > 1e-3) return false
+    if (isFenceWall(w) || Math.abs(w.curveOffset ?? 0) > 1e-3) return false
     const isSameLine =
       axis === 'H'
         ? Math.abs(w.start[1] - coord) <= eps &&
@@ -308,11 +308,11 @@ function determineInwardWallFace(wall: WallNode, room: ZoneNode): WallFace | nul
 function getAllWallEdgesTouchingRoom(room: ZoneNode, levelWalls: readonly WallNode[]): WallNode[] {
   const result = new Map<string, WallNode>()
   for (const wallId of room.boundaryWallIds ?? []) {
-    const w = levelWalls.find((candidate) => candidate.id === wallId && !isRailingWall(candidate))
+    const w = levelWalls.find((candidate) => candidate.id === wallId && !isFenceWall(candidate))
     if (w) result.set(w.id, w)
   }
   for (const wall of levelWalls) {
-    if (isRailingWall(wall) || result.has(wall.id)) continue
+    if (isFenceWall(wall) || result.has(wall.id)) continue
     if (determineInwardWallFace(wall, room) !== null) {
       result.set(wall.id, wall)
     }
@@ -910,6 +910,30 @@ function resolveSingleTarget(params: {
           `Invalid part "${effPart}" for fence/railing "${fence.node.name}".`,
           'Use part: "all", "frame", "infill", or "base".',
         ),
+      }
+    }
+
+    if (fence.kind === 'wall') {
+      if (effPart !== 'all') {
+        return {
+          ok: false,
+          error: toolError(
+            'target_not_found',
+            `Solid wall fence "${fence.node.name}" has no separate "${effPart}" part.`,
+            'Omit part or use part: "all" to paint both faces of the boundary wall.',
+          ),
+        }
+      }
+      return {
+        ok: true,
+        plan: {
+          displayName: fence.node.name ?? trimmed,
+          detailLabel: 'all',
+          apply: (ops, _ref, materialsMap, paintFinishArg) => {
+            applyPaintOpToTarget(ops, [fence.node.id], 'a', materialsMap, paintFinishArg)
+            applyPaintOpToTarget(ops, [fence.node.id], 'b', materialsMap, paintFinishArg)
+          },
+        },
       }
     }
 

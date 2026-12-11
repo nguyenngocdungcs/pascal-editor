@@ -1,7 +1,6 @@
 import {
   type AnyNode,
   getSegmentSlopeFrame,
-  isRailingWall,
   type LevelNode,
   type RoofNode,
   type RoofSegmentNode,
@@ -21,7 +20,7 @@ import {
 import { getFloorLabel } from '../floors/helpers'
 import { isPlainObject, type LotBounds, polygonBounds, type Rect2D } from '../rooms/bss'
 import { getAllProjectRooms } from '../rooms/helpers'
-import { getRoofWorldBounds } from './helpers'
+import { getRoofWorldBounds, isFenceWall } from './helpers'
 
 export const ROOF_TYPES = ['flat', 'gable', 'hip', 'shed', 'mansard', 'barrel'] as const
 export type AiRoofType = (typeof ROOF_TYPES)[number]
@@ -851,7 +850,7 @@ export function computeFloorFootprintBounds(
     (z) => z.spaceRole === 'room' || z.spaceRole === undefined,
   )
   const walls = (operations.findNodes({ type: 'wall', parentId: floorId }) as WallNode[]).filter(
-    (w) => !isRailingWall(w),
+    (w) => !isFenceWall(w),
   )
 
   let minX = Number.POSITIVE_INFINITY
