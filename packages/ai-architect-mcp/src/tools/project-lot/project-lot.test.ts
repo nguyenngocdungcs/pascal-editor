@@ -9,6 +9,8 @@ import type {
   ProjectCreateOptions,
   ProjectStatus,
   SceneDeleteResult,
+  SceneEvent,
+  SceneEventAppendOptions,
   SceneListOptions,
   SceneMeta,
   SceneSaveOptions,
@@ -28,6 +30,7 @@ import { handleCreateProject, handleListProjects, handleOpenProject, handleSetLo
 class MockSceneStore implements SceneStore {
   readonly backend = 'sqlite' as const
   readonly saveCalls: SceneSaveOptions[] = []
+  readonly eventCalls: SceneEventAppendOptions[] = []
   private readonly scenes = new Map<string, SceneWithGraph>()
   private readonly projects = new Map<
     string,
@@ -133,6 +136,18 @@ class MockSceneStore implements SceneStore {
     return meta
   }
 
+  async appendSceneEvent(opts: SceneEventAppendOptions): Promise<SceneEvent> {
+    this.eventCalls.push(opts)
+    return {
+      eventId: this.eventCalls.length,
+      sceneId: opts.sceneId,
+      version: opts.version,
+      kind: opts.kind,
+      createdAt: this.nextTimestamp(),
+      graph: opts.graph,
+    }
+  }
+
   corruptStoredGraph(id: string): void {
     const rec = this.scenes.get(id)
     if (!rec) return
@@ -189,10 +204,16 @@ describe('Project & Lot MCP tools', () => {
       const floor0 = levels.find((l) => l.level === 0)
       expect(floor0?.height).toBe(3.6)
 
-      // Auto-saved as draft
+      // Auto-saved as draft and emitted live scene event
       expect(store.saveCalls).toHaveLength(1)
       expect(store.saveCalls[0]?.saveMode).toBe('draft')
       expect(store.saveCalls[0]?.publish).toBe(false)
+      expect(store.eventCalls).toHaveLength(1)
+      expect(store.eventCalls[0]).toMatchObject({
+        sceneId: 'proj_1',
+        version: 1,
+        kind: 'create_project',
+      })
 
       // Bound as active project
       expect(operations.getActiveScene()?.name).toBe('Nhà phố 5x20m - 3 tầng')

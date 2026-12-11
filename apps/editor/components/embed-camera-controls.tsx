@@ -14,6 +14,8 @@ import {
   type Mesh,
   type Object3D,
   type PerspectiveCamera,
+  Raycaster,
+  Vector2,
   Vector3,
 } from 'three'
 
@@ -30,15 +32,23 @@ const { ACTION } = CameraControlsImpl
 export function EmbedCameraControls({
   sceneReady,
   selectable = true,
+  minDistance = 5,
+  dollyToCursor = false,
+  focusOnDoubleClick = false,
 }: {
   sceneReady: boolean
   selectable?: boolean
+  minDistance?: number
+  dollyToCursor?: boolean
+  focusOnDoubleClick?: boolean
 }) {
   const controls = useRef<CameraControlsImpl>(null!)
   const cameraMode = useViewer((s) => s.cameraMode)
   const walkthroughMode = useViewer((s) => s.walkthroughMode)
   const opened = useRef(false)
   const camera = useThree((state) => state.camera)
+  const gl = useThree((state) => state.gl)
+  const scene = useThree((state) => state.scene)
   const publishNavigationPose = useViewerCameraNavigationSync(controls)
 
   const wheel = cameraMode === 'orthographic' ? ACTION.ZOOM : ACTION.DOLLY
@@ -147,6 +157,42 @@ export function EmbedCameraControls({
     }
   }, [selectable])
 
+  // Double-click any visible 3D surface to move the orbit target there.
+  useEffect(() => {
+    if (!focusOnDoubleClick) return
+    const canvas = gl.domElement
+    const raycaster = new Raycaster()
+    const pointer = new Vector2()
+
+    const isHierarchyVisible = (object: Object3D): boolean => {
+      for (let current: Object3D | null = object; current; current = current.parent) {
+        if (!current.visible) return false
+      }
+      return true
+    }
+
+    const onDoubleClick = (event: MouseEvent) => {
+      const control = controls.current
+      if (!control) return
+      const rect = canvas.getBoundingClientRect()
+      if (rect.width === 0 || rect.height === 0) return
+      pointer.set(
+        ((event.clientX - rect.left) / rect.width) * 2 - 1,
+        -((event.clientY - rect.top) / rect.height) * 2 + 1,
+      )
+      raycaster.setFromCamera(pointer, camera)
+      const hits = raycaster.intersectObjects(scene.children, true)
+      const hit = hits.find(
+        (entry) => (entry.object as Mesh).isMesh && isHierarchyVisible(entry.object),
+      )
+      if (!hit) return
+      void control.moveTo(hit.point.x, hit.point.y, hit.point.z, true)
+    }
+
+    canvas.addEventListener('dblclick', onDoubleClick)
+    return () => canvas.removeEventListener('dblclick', onDoubleClick)
+  }, [focusOnDoubleClick, gl, camera, scene])
+
   const onTransitionStart = useCallback(() => {
     useViewer.getState().setCameraDragging(true)
   }, [])
@@ -159,10 +205,11 @@ export function EmbedCameraControls({
 
   return (
     <CameraControls
+      dollyToCursor={dollyToCursor}
       makeDefault
       maxDistance={100}
       maxPolarAngle={Math.PI / 2 - 0.1}
-      minDistance={5}
+      minDistance={minDistance}
       minPolarAngle={0}
       mouseButtons={mouseButtons}
       onRest={onRest}

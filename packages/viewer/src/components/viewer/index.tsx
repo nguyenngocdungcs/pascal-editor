@@ -425,6 +425,8 @@ interface ViewerProps {
    * Default on; canonical renders (bake) turn it off and keep the neutral studio look.
    */
   daylight?: boolean
+  /** Sky IBL multiplier inside enclosed rooms when `daylight` is on (default `0.1`). */
+  daylightIndoorEnv?: number
   /**
    * Visibility filter on the live canvas. When non-null, every registered
    * node group whose id is not in `isolate` (or in the isolated set's
@@ -529,6 +531,7 @@ const Viewer = forwardRef<ViewerHandle, ViewerProps>(function Viewer(
     defaultRender,
     presentation: suppliedPresentation,
     daylight = true,
+    daylightIndoorEnv = 0.1,
     isolate,
     sceneReadyKey,
     onSceneReadyChange,
@@ -736,6 +739,7 @@ const Viewer = forwardRef<ViewerHandle, ViewerProps>(function Viewer(
             <ImmersiveSession>
               <ViewerScene
                 daylight={daylight}
+                daylightIndoorEnv={daylightIndoorEnv}
                 disablePostFx
                 hoverStyles={hoverStyles}
                 immersiveXR
@@ -755,6 +759,7 @@ const Viewer = forwardRef<ViewerHandle, ViewerProps>(function Viewer(
           ) : (
             <ViewerScene
               daylight={daylight}
+              daylightIndoorEnv={daylightIndoorEnv}
               disablePostFx={disablePostFx}
               hoverStyles={hoverStyles}
               renderErrorHandlers={[onRenderError]}
@@ -779,6 +784,7 @@ const Viewer = forwardRef<ViewerHandle, ViewerProps>(function Viewer(
 function ViewerScene({
   children,
   daylight,
+  daylightIndoorEnv,
   disablePostFx,
   hoverStyles,
   immersiveXR = false,
@@ -796,6 +802,7 @@ function ViewerScene({
   children?: React.ReactNode
   /** Built-in daylight for the colored appearance (off for canonical renders). */
   daylight: boolean
+  daylightIndoorEnv: number
   disablePostFx: boolean
   hoverStyles: HoverStyles
   immersiveXR?: boolean
@@ -847,7 +854,7 @@ function ViewerScene({
         telemetry={telemetry?.collector}
       />
       <SceneErrorBoundary handlers={renderErrorHandlers}>
-        {daylight && colored && <DaylightAtmosphere />}
+        {daylight && colored && <DaylightAtmosphere indoorEnv={daylightIndoorEnv} />}
         <Lights />
         {SceneWrapper ? <SceneWrapper>{spatialScene}</SceneWrapper> : spatialScene}
         {!immersiveXR && <PostProcessing disablePostFx={disablePostFx} hoverStyles={hoverStyles} />}

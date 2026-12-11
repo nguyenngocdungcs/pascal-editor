@@ -81,7 +81,7 @@ const UP = new Vector3(0, 1, 0)
  * Installed through the generic `SceneAtmosphere` seam, so a plugin atmosphere mounted later
  * still takes precedence.
  */
-export function DaylightAtmosphere() {
+export function DaylightAtmosphere({ indoorEnv = 0.1 }: { indoorEnv?: number } = {}) {
   const renderer = useThree((s) => s.gl) as unknown as WebGPURenderer
   const timeOfDay = useViewer((s) => s.timeOfDay)
   const timeOfDayMinutes = useViewer((s) => s.timeOfDayMinutes)
@@ -160,6 +160,7 @@ export function DaylightAtmosphere() {
     installDaylightMaterialHooks()
     setDaylightRenderer(renderer, true)
     daylightUniforms.albedoClamp.value = 1
+    daylightRooms.indoorEnv.value = indoorEnv
     return () => {
       restoreLampEmitters()
       setDaylightRenderer(renderer, false)
@@ -169,8 +170,9 @@ export function DaylightAtmosphere() {
       daylightUniforms.glowComp.value = 1
       daylightUniforms.emitterExpInv.value = 1
       daylightRooms.lampView.value = 1
+      daylightRooms.indoorEnv.value = 0.1
     }
-  }, [renderer])
+  }, [renderer, indoorEnv])
 
   useEffect(() => {
     daylightUniforms.eon.value = EON[quality]
@@ -323,7 +325,8 @@ export function DaylightAtmosphere() {
       // Metered exposure: the irradiance where the camera stands — outside: sun + sky; inside a
       // room: its windows + bounce + lamps — exposed towards mid-grey with partial adaptation (dark
       // scenes stay a bit dark), up to +2 EV indoors.
-      const { room, inside } = daylightRooms.isEnclosedAt(camera.position)
+      const { room, inside } =
+        indoorEnv >= 1 ? { room: -1, inside: false } : daylightRooms.isEnclosedAt(camera.position)
       daylightUniforms.cameraOutside.value = inside ? 0 : 1
       const skyE = Math.PI * 0.45 * luminance(sky.radianceCpu(UP)) * ENV_INTENSITY
       // Outside, the lit rooms in view count too: a cutaway of lamplit rooms exposes for them.

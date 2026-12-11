@@ -177,7 +177,8 @@ export function readProjectCounts(operations: SceneOperations): {
 }
 
 /**
- * Save the active project as a browser-visible draft and refresh active metadata.
+ * Save the active project as a browser-visible draft, emit a live scene event
+ * for SSE subscribers, and refresh active metadata.
  */
 export async function saveDraft(
   operations: SceneOperations,
@@ -187,6 +188,7 @@ export async function saveDraft(
   if (!active) {
     throw new Error('No active project to save.')
   }
+  const graph = operations.exportSceneGraph()
   const saved = await operations.saveScene({
     id: active.id,
     name: active.name,
@@ -194,11 +196,19 @@ export async function saveDraft(
     ownerId: active.ownerId,
     thumbnailUrl: active.thumbnailUrl,
     ...(active.version > 0 ? { expectedVersion: active.version } : {}),
-    graph: operations.exportSceneGraph(),
+    graph,
     saveMode: 'draft',
     publish: false,
     operation,
   })
   operations.setActiveScene(saved)
+  if (operations.canAppendSceneEvents) {
+    await operations.appendSceneEvent({
+      sceneId: saved.id,
+      version: saved.version,
+      kind: operation,
+      graph,
+    })
+  }
   return saved
 }
